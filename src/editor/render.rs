@@ -16,6 +16,56 @@ pub struct RenderOutput {
     pub new_cursor_col: usize,
 }
 
+/// Measures the display column width of the final line of a raw `PS1` string,
+/// ignoring CSI (`\e[...`), OSC (`\e]...\a` / `\e\\`), 2-byte/charset escapes,
+/// and control characters.
+#[must_use]
+pub fn measure_prompt_tail_width(raw: &str) -> usize {
+    let mut col = 0_usize;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    for seq_ch in chars.by_ref() {
+                        if ('@'..='~').contains(&seq_ch) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    let _ = chars.next();
+                    let mut prev_esc = false;
+                    for seq_ch in chars.by_ref() {
+                        if seq_ch == '\x07' || (prev_esc && seq_ch == '\\') {
+                            break;
+                        }
+                        prev_esc = seq_ch == '\x1b';
+                    }
+                }
+                Some('(' | ')' | '*' | '+') => {
+                    let _ = chars.next();
+                    let _ = chars.next();
+                }
+                Some(_) => {
+                    let _ = chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch == '\n' || ch == '\r' {
+            col = 0;
+            continue;
+        }
+        if !ch.is_control() {
+            col += ch.width().unwrap_or(0);
+        }
+    }
+    col
+}
+
 /// Strips ANSI escape sequences (CSI and BEL/ST-terminated OSC) and control
 /// characters from untrusted text (such as filenames or history entries)
 /// before rendering to the terminal.
@@ -78,7 +128,8 @@ pub fn format_ghost_preview(kind: &SuggestionKind) -> String {
 }
 
 /// Renders the current line buffer, optional inline ghost suggestion, and
-/// optional compact candidate list (up to 5 items) safely within `term_cols`.
+/// optional compact candidate list (up to 5 items) safely within the
+/// remaining width after `prompt_col` inside `term_cols`.
 #[must_use]
 pub fn render_prompt_line(
     buffer: &LineBuffer,
@@ -86,6 +137,7 @@ pub fn render_prompt_line(
     active_token: &str,
     suggestion: Option<&SuggestionKind>,
     candidate_bar: Option<(&[String], usize)>,
+    prompt_col: usize,
     term_cols: usize,
 ) -> RenderOutput {
     let mut ansi = String::new();
@@ -102,7 +154,15 @@ pub fn render_prompt_line(
     let cursor_cols = buffer.cursor_display_width();
     let at_end = buffer.cursor() == buffer.len_chars();
 
-    let max_line_cols = term_cols.saturating_sub(1);
+    let effective_prompt_col = if term_cols > 0 {
+        prompt_col % term_cols
+    } else {
+        0
+    };
+    let max_line_cols = term_cols
+        .saturating_sub(effective_prompt_col)
+        .saturating_sub(1);
+    let max_bar_cols = term_cols.saturating_sub(1);
     let avail_ghost_cols = max_line_cols.saturating_sub(total_cols);
 
     let mut ghost_cols = 0_usize;
@@ -123,7 +183,7 @@ pub fn render_prompt_line(
 
     if let Some((candidates, selected)) = candidate_bar {
         if candidates.len() > 1 {
-            let bar = format_candidate_bar(candidates, selected, max_line_cols);
+            let bar = format_candidate_bar(candidates, selected, max_bar_cols);
             if !bar.is_empty() {
                 // Step down/up once first so bottom-row scroll happens before saving cursor.
                 ansi.push_str("\n\x1b[1A\x1b7\r\n\x1b[K");
@@ -313,10 +373,47 @@ mod tests {
                 "/opt/dspace9/repos/".to_string(),
             )),
             None,
+            0,
             80,
         );
         assert!(out.ansi.contains("cd /opt/dspace9/rep\x1b[90mos/\x1b[0m"));
         assert!(out.ansi.ends_with("\x1b[3D"));
         assert_eq!(out.new_cursor_col, 19);
+    }
+
+    #[test]
+    fn measures_ps1_tail_width_and_truncates_ghost_with_prompt_offset() {
+        let ps1 = "\x1b]0;gcris@vm: ~\x07\x1b[01;32mgcris@vm\x1b[00m:\x1b[01;34m~/şişli\x1b[00m$ ";
+        assert_eq!(
+            measure_prompt_tail_width(ps1),
+            "gcris@vm:~/şişli$ ".chars().count()
+        );
+
+        let multiline_ps1 = "\x1b[36m/opt/dspace9\x1b[0m\r\n\x1b[32muser@host\x1b[0m> ";
+        assert_eq!(
+            measure_prompt_tail_width(multiline_ps1),
+            "user@host> ".len()
+        );
+
+        let mut buf = LineBuffer::new();
+        buf.set_text("pm2");
+        let long_suffix = " logs ".to_string() + &"x".repeat(120);
+        let out = render_prompt_line(
+            &buf,
+            0,
+            "pm2",
+            Some(&SuggestionKind::HistorySuffix(long_suffix)),
+            None,
+            29,
+            120,
+        );
+        // Available on line: 120 - 29 - 1 = 90 columns total; `pm2` uses 3, ghost capped at 87 cols.
+        let stripped = sanitize_display(&out.ansi);
+        assert!(
+            display_str_width(&stripped) <= 90,
+            "got width {} for {stripped:?}",
+            display_str_width(&stripped)
+        );
+        assert!(stripped.ends_with('…'));
     }
 }

@@ -36,6 +36,7 @@ const MAX_PS1_BUF: usize = 4096;
 const POLL_IDLE_MS: u16 = 100;
 const POLL_SUBMIT_MS: u16 = 25;
 const DEFAULT_TERM_COLS: usize = 80;
+const MAX_PASTE_BYTES: usize = 4096;
 
 static SAVED_TERMIOS: Mutex<Option<Termios>> = Mutex::new(None);
 static SIGWINCH_FLAG: AtomicBool = AtomicBool::new(false);
@@ -198,6 +199,36 @@ impl KeyDecoder {
                     }
                     _ => EscapeDecode::YieldAll,
                 },
+                Some(b'2') => {
+                    if slice.len() < 6 {
+                        if b"\x1b[200~".starts_with(slice) {
+                            EscapeDecode::NeedMore
+                        } else {
+                            EscapeDecode::YieldAll
+                        }
+                    } else if slice.starts_with(b"\x1b[200~") {
+                        let body_and_rest = slice.get(6..).unwrap_or(&[]);
+                        if let Some(rel_end) = find_subslice(body_and_rest, b"\x1b[201~") {
+                            let consumed = 6 + rel_end + 6;
+                            let body = body_and_rest.get(..rel_end).unwrap_or(&[]);
+                            let event = match std::str::from_utf8(body) {
+                                Ok(text) if text.chars().all(|c| !c.is_control()) => {
+                                    KeyInput::Paste(text.to_string())
+                                }
+                                _ => KeyInput::RawYield(
+                                    slice.get(..consumed).unwrap_or(&[]).to_vec(),
+                                ),
+                            };
+                            EscapeDecode::Matched { event, consumed }
+                        } else if slice.len() > MAX_PASTE_BYTES {
+                            EscapeDecode::YieldAll
+                        } else {
+                            EscapeDecode::NeedMore
+                        }
+                    } else {
+                        EscapeDecode::YieldAll
+                    }
+                }
                 _ => EscapeDecode::YieldAll,
             },
             Some(b'O') => match slice.get(2) {
@@ -221,6 +252,13 @@ enum EscapeDecode {
     NeedMore,
     Matched { event: KeyInput, consumed: usize },
     YieldAll,
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
 const fn utf8_char_len(first_byte: u8) -> usize {
@@ -463,6 +501,7 @@ struct SessionCtx {
     alt_screen: bool,
     ps1_buffer_deadline: Option<Instant>,
     ps1_buf: Vec<u8>,
+    ps1_width: usize,
     child_pid: Pid,
     cwd: PathBuf,
     home_dir: Option<PathBuf>,
@@ -491,6 +530,7 @@ impl SessionCtx {
             alt_screen: false,
             ps1_buffer_deadline: None,
             ps1_buf: Vec::new(),
+            ps1_width: 0,
             child_pid,
             cwd,
             home_dir,
@@ -707,6 +747,7 @@ fn handle_prompt_stdin(
                 &ctx.commands,
                 &live_reader,
                 &tab_reader,
+                ctx.ps1_width,
                 ctx.term_cols,
             )
         };
@@ -740,9 +781,11 @@ fn handle_prompt_stdin(
                     stdout,
                 )?;
             }
-            EditorOutcome::CtrlC => {
-                stdout.write_all(b"\x1b[J^C\r\n")?;
-                stdout.flush()?;
+            EditorOutcome::CtrlC { clear_ghost_ansi } => {
+                if !clear_ghost_ansi.is_empty() {
+                    stdout.write_all(clear_ghost_ansi.as_bytes())?;
+                    stdout.flush()?;
+                }
                 ctx.state = WrapperState::Passthrough;
                 write_all_fd(master, b"\x03")?;
             }
@@ -811,9 +854,13 @@ fn yield_to_bash(
     let mut payload =
         Vec::with_capacity(line.len() + chars_after_cursor * 3 + trigger_bytes.len() + 12);
     if !line.is_empty() {
-        payload.extend_from_slice(b"\x1b[200~");
-        payload.extend_from_slice(line.as_bytes());
-        payload.extend_from_slice(b"\x1b[201~");
+        if line.bytes().all(|b| b >= 0x20 && b != 0x7f) {
+            payload.extend_from_slice(line.as_bytes());
+        } else {
+            payload.extend_from_slice(b"\x1b[200~");
+            payload.extend_from_slice(line.as_bytes());
+            payload.extend_from_slice(b"\x1b[201~");
+        }
         for _ in 0..chars_after_cursor {
             payload.extend_from_slice(b"\x1b[D");
         }
@@ -927,6 +974,15 @@ fn apply_parsed_chunk<W: io::Write>(
                 // Bash already echoed type-ahead bytes right after PS1.
                 ctx.state = WrapperState::Passthrough;
             } else {
+                let mut ps1_raw = ctx.ps1_buf.clone();
+                if let Some(chunk_ps1) = parsed.visible.get(visible_start..last_offset) {
+                    ps1_raw.extend_from_slice(chunk_ps1);
+                }
+                if !ps1_raw.is_empty() {
+                    ctx.ps1_width = crate::editor::render::measure_prompt_tail_width(
+                        &String::from_utf8_lossy(&ps1_raw),
+                    );
+                }
                 ctx.refresh_cwd();
                 ctx.editor.reset();
                 ctx.state = WrapperState::Prompt;
@@ -1095,5 +1151,30 @@ mod tests {
 
         assert!(process_master_bytes(&mut ctx, b"bg_output\n", &mut out).is_ok());
         assert_eq!(ctx.state, WrapperState::Passthrough);
+    }
+
+    #[test]
+    fn decodes_single_line_bracketed_paste_and_yields_multiline_paste() {
+        let mut decoder = KeyDecoder::default();
+
+        // Split across chunks: `\x1b[200~mkdir dsoace` then `9/bosh_sil\x1b[201~\t`.
+        let part1 = decoder.decode(b"\x1b[200~mkdir dsoace");
+        assert!(part1.is_empty());
+
+        let part2 = decoder.decode(b"9/bosh_sil\x1b[201~\t");
+        assert_eq!(part2.len(), 2);
+        assert_eq!(
+            part2.first().map(|k| &k.input),
+            Some(&KeyInput::Paste("mkdir dsoace9/bosh_sil".to_string()))
+        );
+        assert_eq!(part2.get(1).map(|k| &k.input), Some(&KeyInput::Tab));
+
+        // Multi-line paste yields raw bytes directly to Bash.
+        let multiline = decoder.decode(b"\x1b[200~echo 1\necho 2\x1b[201~");
+        assert_eq!(multiline.len(), 1);
+        assert!(matches!(
+            multiline.first().map(|k| &k.input),
+            Some(KeyInput::RawYield(_))
+        ));
     }
 }

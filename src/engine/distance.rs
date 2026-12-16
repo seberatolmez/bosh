@@ -48,9 +48,12 @@ pub fn score(query: &str, candidate: &str) -> Option<f64> {
         }
     }
 
-    // Weighted Damerau-Levenshtein (optimal string alignment with digit protection).
-    if let Some(dl_cost) = weighted_damerau_levenshtein(&q_chars, &c_chars, threshold) {
-        best = Some(best.map_or(dl_cost, |cur| cur.min(dl_cost)));
+    // Weighted Damerau-Levenshtein (optimal string alignment with digit protection;
+    // require >= 2 chars to avoid 1-char false positives like `.` -> `w`).
+    if q_len >= 2 {
+        if let Some(dl_cost) = weighted_damerau_levenshtein(&q_chars, &c_chars, threshold) {
+            best = Some(best.map_or(dl_cost, |cur| cur.min(dl_cost)));
+        }
     }
 
     let _ = c_len;
@@ -341,5 +344,12 @@ mod tests {
 
         let upper_i = score("istanbul", "İstanbul");
         assert!(upper_i.is_some_and(|s| s <= 0.5), "got {upper_i:?}");
+    }
+
+    #[test]
+    fn avoids_single_char_unrelated_typos_while_keeping_prefixes() {
+        assert_eq!(score(".", "w"), None);
+        assert_eq!(score("a", "b"), None);
+        assert_eq!(score("d", "dspace9"), Some(0.1));
     }
 }

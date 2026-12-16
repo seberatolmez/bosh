@@ -189,6 +189,9 @@ fn advance_dir_segment(
             if !entry.is_dir {
                 continue;
             }
+            if entry.name.starts_with('.') && !seg.starts_with('.') {
+                continue;
+            }
             if let Some((cost, is_typo)) = score_segment(seg, &entry.name, is_complete, false) {
                 if cost == 0.0 {
                     exact_matched = true;
@@ -285,21 +288,31 @@ fn finish_final_segment(
         let node_incomplete = node.had_incomplete || !is_complete;
 
         for entry in snapshot.entries {
+            if entry.name.starts_with('.') && !final_seg.starts_with('.') {
+                continue;
+            }
             if role == ArgRole::ExistingDir && !entry.is_dir {
                 continue;
             }
             if final_seg.is_empty() {
-                if !entry.name.starts_with('.') {
-                    let mut segs = node.display_segments.clone();
-                    segs.push(entry.name.clone());
-                    let display = format_display_path(style, &segs, entry.is_dir);
-                    scored.push((node.total_cost + 0.1, node.used_typo, false, display));
+                if role == ArgRole::Executable
+                    && !entry.is_dir
+                    && !reader.is_executable_file(&node.fs_path.join(&entry.name))
+                {
+                    continue;
                 }
+                let mut segs = node.display_segments.clone();
+                segs.push(entry.name.clone());
+                let display = format_display_path(style, &segs, entry.is_dir);
+                scored.push((node.total_cost + 0.1, node.used_typo, false, display));
                 continue;
             }
 
             let allow_typo = match role {
-                ArgRole::ExistingDir | ArgRole::ExistingPath | ArgRole::EditTarget => is_complete,
+                ArgRole::ExistingDir
+                | ArgRole::ExistingPath
+                | ArgRole::EditTarget
+                | ArgRole::Executable => is_complete,
                 ArgRole::CopyMove => is_complete && entry.is_dir,
                 ArgRole::NewTarget | ArgRole::RemoteOrOpaque | ArgRole::Unknown => false,
             };
@@ -307,6 +320,12 @@ fn finish_final_segment(
             if let Some((seg_cost, seg_typo)) =
                 score_segment(final_seg, &entry.name, allow_typo, true)
             {
+                if role == ArgRole::Executable
+                    && !entry.is_dir
+                    && !reader.is_executable_file(&node.fs_path.join(&entry.name))
+                {
+                    continue;
+                }
                 let total_typo = node.used_typo || seg_typo;
                 // Suppress typo corrections whenever any directory on the path was incomplete.
                 if total_typo && node_incomplete {
@@ -458,20 +477,26 @@ pub fn shell_quote_if_needed(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use super::*;
     use crate::fs_cache::{DirEntryMeta, DirSnapshot, IncompleteReason};
 
     struct MockDirReader {
         dirs: HashMap<PathBuf, DirSnapshot>,
+        non_executables: HashSet<PathBuf>,
     }
 
     impl MockDirReader {
         fn new() -> Self {
             Self {
                 dirs: HashMap::new(),
+                non_executables: HashSet::new(),
             }
+        }
+
+        fn mark_non_executable(&mut self, path: &str) {
+            self.non_executables.insert(PathBuf::from(path));
         }
 
         fn insert(&mut self, path: &str, entries: &[(&str, bool)], comp: SnapshotCompleteness) {
@@ -501,6 +526,10 @@ mod tests {
                 entries: Vec::new(),
                 completeness: SnapshotCompleteness::Incomplete(IncompleteReason::IoError),
             })
+        }
+
+        fn is_executable_file(&self, path: &Path) -> bool {
+            !self.non_executables.contains(path)
         }
     }
 
@@ -633,5 +662,69 @@ mod tests {
             DEFAULT_BEAM_WIDTH,
         );
         assert_eq!(res.candidates, vec!["~/'my docs'/"]);
+    }
+
+    #[test]
+    fn hides_dotfiles_unless_leading_dot_and_filters_non_executable_commands() {
+        let mut fs = MockDirReader::new();
+        fs.insert(
+            "/home/user",
+            &[
+                (".bashrc", false),
+                (".bash_history", false),
+                ("run.sh", false),
+                ("scripts", true),
+            ],
+            SnapshotCompleteness::Complete,
+        );
+        fs.mark_non_executable("/home/user/.bashrc");
+        fs.mark_non_executable("/home/user/.bash_history");
+
+        // `./bas` must NOT suggest `.bashrc` or `.bash_history`.
+        let cmd_no_dot = resolve_path_candidates(
+            "./bas",
+            Path::new("/home/user"),
+            None,
+            ArgRole::Executable,
+            &fs,
+            DEFAULT_BEAM_WIDTH,
+        );
+        assert!(cmd_no_dot.candidates.is_empty(), "{cmd_no_dot:?}");
+
+        // `./.bas` in Executable position still rejects non-executable dotfiles.
+        let cmd_dot_non_exec = resolve_path_candidates(
+            "./.bas",
+            Path::new("/home/user"),
+            None,
+            ArgRole::Executable,
+            &fs,
+            DEFAULT_BEAM_WIDTH,
+        );
+        assert!(
+            cmd_dot_non_exec.candidates.is_empty(),
+            "{cmd_dot_non_exec:?}"
+        );
+
+        // `./ru` and `./sc` suggest executable scripts and directories.
+        let exec_script = resolve_path_candidates(
+            "./ru",
+            Path::new("/home/user"),
+            None,
+            ArgRole::Executable,
+            &fs,
+            DEFAULT_BEAM_WIDTH,
+        );
+        assert_eq!(exec_script.candidates, vec!["./run.sh"]);
+
+        // ExistingPath with explicit `.` (`cat .bas`) DOES suggest `.bash_history`/`.bashrc`.
+        let cat_dot = resolve_path_candidates(
+            ".bas",
+            Path::new("/home/user"),
+            None,
+            ArgRole::ExistingPath,
+            &fs,
+            DEFAULT_BEAM_WIDTH,
+        );
+        assert!(cat_dot.candidates.contains(&".bashrc".to_string()));
     }
 }

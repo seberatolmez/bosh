@@ -13,10 +13,11 @@ use crate::engine::distance;
 pub const MAX_COMMAND_CANDIDATES: usize = 5;
 
 /// Common Bash builtins included in the command index by default.
-pub const BASH_BUILTINS: [&str; 32] = [
-    "alias", "bg", "bind", "builtin", "cd", "command", "declare", "dirs", "echo", "enable", "eval",
-    "exec", "exit", "export", "fg", "hash", "history", "jobs", "kill", "local", "popd", "printf",
-    "pushd", "pwd", "read", "readonly", "set", "shift", "source", "type", "ulimit", "unset",
+pub const BASH_BUILTINS: [&str; 33] = [
+    ".", "alias", "bg", "bind", "builtin", "cd", "command", "declare", "dirs", "echo", "enable",
+    "eval", "exec", "exit", "export", "fg", "hash", "history", "jobs", "kill", "local", "popd",
+    "printf", "pushd", "pwd", "read", "readonly", "set", "shift", "source", "type", "ulimit",
+    "unset",
 ];
 
 /// Result of matching a typed command word against [`CommandIndex`].
@@ -118,9 +119,13 @@ impl CommandIndex {
             return Vec::new();
         }
 
+        let query_chars = query.chars().count();
         let mut matches = Vec::new();
         for cmd in &self.commands {
             if let Some(cost) = distance::score(query, cmd) {
+                if cost > 0.1 && query_chars < 2 {
+                    continue;
+                }
                 matches.push(CommandMatch {
                     name: cmd.clone(),
                     score: cost,
@@ -215,5 +220,19 @@ mod tests {
             matches.first().map(|m| (m.name.as_str(), m.is_typo)),
             Some(("systemctl", false))
         );
+    }
+
+    #[test]
+    fn single_char_command_query_never_suggests_unrelated_typos() {
+        let index = CommandIndex::from_parts(
+            [".", "w", "cd", "cat"].into_iter().map(ToString::to_string),
+            HashMap::new(),
+        );
+        let dot_matches = index.suggest(".", MAX_COMMAND_CANDIDATES);
+        assert!(!dot_matches.iter().any(|m| m.is_typo));
+        assert!(!dot_matches.iter().any(|m| m.name == "w"));
+
+        let q_matches = index.suggest("q", MAX_COMMAND_CANDIDATES);
+        assert_eq!(q_matches, Vec::<CommandMatch>::new());
     }
 }

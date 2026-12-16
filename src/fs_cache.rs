@@ -80,6 +80,26 @@ pub trait DirReader {
             SnapshotCompleteness::Incomplete(IncompleteReason::IoError)
         )
     }
+
+    /// Checks whether `path` is an executable regular file.
+    fn is_executable_file(&self, _path: &Path) -> bool {
+        true
+    }
+}
+
+/// Checks whether `path` is a regular file with executable permission bits.
+#[cfg(unix)]
+#[must_use]
+pub fn is_path_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::metadata(path).is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+}
+
+/// Checks whether `path` is an existing regular file.
+#[cfg(not(unix))]
+#[must_use]
+pub fn is_path_executable(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.is_file())
 }
 
 /// Synchronous bounded directory reader capped at [`MAX_DIR_ENTRIES`].
@@ -93,6 +113,10 @@ impl DirReader for SyncFsDirReader {
 
     fn dir_exists(&self, dir: &Path) -> bool {
         dir.is_dir()
+    }
+
+    fn is_executable_file(&self, path: &Path) -> bool {
+        is_path_executable(path)
     }
 }
 
@@ -173,6 +197,10 @@ enum WorkerMsg {
         dir: PathBuf,
         reply: mpsc::Sender<bool>,
     },
+    IsExecutable {
+        path: PathBuf,
+        reply: mpsc::Sender<bool>,
+    },
 }
 
 type BackendReadFn = Arc<dyn Fn(&Path) -> DirSnapshot + Send + Sync>;
@@ -184,11 +212,13 @@ pub struct AsyncDirCache {
     generation: Arc<AtomicU64>,
     cache: Arc<Mutex<HashMap<PathBuf, CachedSnapshot>>>,
     exists_cache: Arc<Mutex<HashMap<PathBuf, CachedExists>>>,
+    exec_cache: Arc<Mutex<HashMap<PathBuf, CachedExists>>>,
     worker_tx: Mutex<Option<mpsc::Sender<WorkerMsg>>>,
     worker_busy: Arc<AtomicU64>,
     active_workers: Arc<AtomicU64>,
     backend_read: BackendReadFn,
     backend_exists: BackendExistsFn,
+    backend_exec: BackendExistsFn,
 }
 
 impl std::fmt::Debug for AsyncDirCache {
@@ -214,6 +244,7 @@ impl AsyncDirCache {
             DEFAULT_CACHE_TTL,
             Arc::new(|dir| read_dir_bounded(dir, MAX_DIR_ENTRIES)),
             Arc::new(Path::is_dir),
+            Arc::new(is_path_executable),
         )
     }
 
@@ -223,6 +254,7 @@ impl AsyncDirCache {
         ttl: Duration,
         backend_read: BackendReadFn,
         backend_exists: BackendExistsFn,
+        backend_exec: BackendExistsFn,
     ) -> Self {
         let generation = Arc::new(AtomicU64::new(1));
         let worker_busy = Arc::new(AtomicU64::new(0));
@@ -233,6 +265,7 @@ impl AsyncDirCache {
             Arc::clone(&active_workers),
             Arc::clone(&backend_read),
             Arc::clone(&backend_exists),
+            Arc::clone(&backend_exec),
         );
 
         Self {
@@ -240,11 +273,13 @@ impl AsyncDirCache {
             generation,
             cache: Arc::new(Mutex::new(HashMap::new())),
             exists_cache: Arc::new(Mutex::new(HashMap::new())),
+            exec_cache: Arc::new(Mutex::new(HashMap::new())),
             worker_tx: Mutex::new(Some(tx)),
             worker_busy,
             active_workers,
             backend_read,
             backend_exists,
+            backend_exec,
         }
     }
 
@@ -255,6 +290,9 @@ impl AsyncDirCache {
             guard.clear();
         }
         if let Ok(mut guard) = self.exists_cache.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.exec_cache.lock() {
             guard.clear();
         }
     }
@@ -385,6 +423,45 @@ impl AsyncDirCache {
         exists
     }
 
+    /// Checks whether `path` is an executable regular file within `timeout`,
+    /// returning `false` on timeout.
+    #[must_use]
+    pub fn is_executable_with_timeout(&self, path: &Path, timeout: Duration) -> bool {
+        let gen = self.generation.load(Ordering::SeqCst);
+        let now = Instant::now();
+
+        if let Ok(guard) = self.exec_cache.lock() {
+            if let Some(entry) = guard.get(path) {
+                if entry.generation == gen && now.duration_since(entry.inserted_at) <= self.ttl {
+                    return entry.exists;
+                }
+            }
+        }
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if !self.dispatch(WorkerMsg::IsExecutable {
+            path: path.to_path_buf(),
+            reply: reply_tx,
+        }) {
+            return false;
+        }
+
+        let is_exec = reply_rx.recv_timeout(timeout).unwrap_or(false);
+        if self.generation.load(Ordering::SeqCst) == gen {
+            if let Ok(mut guard) = self.exec_cache.lock() {
+                guard.insert(
+                    path.to_path_buf(),
+                    CachedExists {
+                        exists: is_exec,
+                        inserted_at: Instant::now(),
+                        generation: gen,
+                    },
+                );
+            }
+        }
+        is_exec
+    }
+
     fn dispatch(&self, msg: WorkerMsg) -> bool {
         let Ok(mut tx_guard) = self.worker_tx.lock() else {
             return false;
@@ -401,6 +478,7 @@ impl AsyncDirCache {
                 Arc::clone(&self.active_workers),
                 Arc::clone(&self.backend_read),
                 Arc::clone(&self.backend_exists),
+                Arc::clone(&self.backend_exec),
             );
             *tx_guard = Some(new_tx);
         }
@@ -420,6 +498,7 @@ fn spawn_worker(
     active_workers: Arc<AtomicU64>,
     backend_read: BackendReadFn,
     backend_exists: BackendExistsFn,
+    backend_exec: BackendExistsFn,
 ) -> mpsc::Sender<WorkerMsg> {
     let (tx, rx) = mpsc::channel::<WorkerMsg>();
     active_workers.fetch_add(1, Ordering::SeqCst);
@@ -441,6 +520,10 @@ fn spawn_worker(
                 WorkerMsg::DirExists { dir, reply } => {
                     let exists = backend_exists(&dir);
                     let _ = reply.send(exists);
+                }
+                WorkerMsg::IsExecutable { path, reply } => {
+                    let is_exec = backend_exec(&path);
+                    let _ = reply.send(is_exec);
                 }
             }
             worker_busy.fetch_sub(1, Ordering::SeqCst);
@@ -465,6 +548,10 @@ impl DirReader for TimeoutDirReader<'_> {
 
     fn dir_exists(&self, dir: &Path) -> bool {
         self.cache.dir_exists_with_timeout(dir, self.timeout)
+    }
+
+    fn is_executable_file(&self, path: &Path) -> bool {
+        self.cache.is_executable_with_timeout(path, self.timeout)
     }
 }
 
@@ -493,6 +580,7 @@ mod tests {
                     completeness: SnapshotCompleteness::Complete,
                 }
             }),
+            Arc::new(|_| true),
             Arc::new(|_| true),
         );
 

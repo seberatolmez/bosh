@@ -370,3 +370,39 @@ fn closing_master_pty_propagates_sighup_and_exits_cleanly() -> TestResult {
     assert!(exited, "expected bosh to exit cleanly after PTY hangup");
     Ok(())
 }
+
+#[test]
+fn single_line_paste_stays_in_prompt_and_ctrl_c_prints_once_without_yield_flash() -> TestResult {
+    let mut s = PtySession::spawn("ux_fixes")?;
+    fs::create_dir_all(s.ws.work().join("dspace9"))?;
+    s.read_until("P34> ", Duration::from_secs(5))?;
+
+    // 1. Single-line bracketed paste must stay in Prompt mode so Tab fixes `dsoace9`.
+    s.send(b"\x1b[200~mkdir dsoace9/bosh_sil\x1b[201~\t\r")?;
+    s.read_until("P34> ", Duration::from_secs(5))?;
+    assert!(
+        s.ws.work().join("dspace9/bosh_sil").is_dir(),
+        "expected pasted mkdir dsoace9/bosh_sil + Tab to create dspace9/bosh_sil"
+    );
+
+    // 2. Ctrl+C must emit `^C` only once and return cleanly to Prompt mode.
+    s.send(b"echo cancel_me\x03")?;
+    let ctrl_c_out = s.read_until("P34> ", Duration::from_secs(5))?;
+    assert_eq!(
+        ctrl_c_out.matches("^C").count(),
+        1,
+        "expected single ^C, got: {ctrl_c_out:?}"
+    );
+
+    // 3. YieldToBash on a plain printable line must NOT flash Readline inverse video (`\x1b[7m`).
+    s.send(b"printf 'plain_yield_ok'\t")?;
+    std::thread::sleep(Duration::from_millis(120));
+    s.send(b"\x03")?;
+    let yield_out = s.read_until("P34> ", Duration::from_secs(5))?;
+    assert!(
+        !yield_out.contains("\x1b[7m"),
+        "unexpected inverse-video flash during YieldToBash: {yield_out:?}"
+    );
+
+    s.exit_cleanly()
+}

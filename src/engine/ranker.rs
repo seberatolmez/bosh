@@ -79,6 +79,13 @@ pub fn suggest(
                     candidates,
                 });
             }
+            if best_name == ctx.token {
+                return history_suffix.map(|suffix| Suggestion {
+                    kind: SuggestionKind::HistorySuffix(suffix),
+                    token_char_range: ctx.char_range,
+                    candidates: Vec::new(),
+                });
+            }
             if let Some(suffix) = history_suffix {
                 return Some(Suggestion {
                     kind: SuggestionKind::HistorySuffix(suffix),
@@ -86,13 +93,11 @@ pub fn suggest(
                     candidates,
                 });
             }
-            if best_name != ctx.token {
-                return Some(Suggestion {
-                    kind: SuggestionKind::TokenCompletion(best_name),
-                    token_char_range: ctx.char_range,
-                    candidates,
-                });
-            }
+            return Some(Suggestion {
+                kind: SuggestionKind::TokenCompletion(best_name),
+                token_char_range: ctx.char_range,
+                candidates,
+            });
         }
     }
 
@@ -102,7 +107,7 @@ pub fn suggest(
             role, destructive, ..
         } => Some((*role, *destructive)),
         TokenPosition::Redirection { role } => Some((*role, false)),
-        TokenPosition::Command if ctx.eligible_for_path_fix => Some((ArgRole::ExistingPath, false)),
+        TokenPosition::Command if ctx.eligible_for_path_fix => Some((ArgRole::Executable, false)),
         TokenPosition::Command | TokenPosition::Opaque => None,
     };
 
@@ -281,5 +286,28 @@ mod tests {
         // 6. Unknown command non-path arg yields nothing (Yield to Bash)
         let yield_git = suggest("git checkout mai", 16, base, None, &hist, &cmds, &fs);
         assert_eq!(yield_git, None);
+    }
+
+    #[test]
+    fn exact_command_match_does_not_attach_prefix_siblings_to_candidates() {
+        let fs = MemFs::new();
+        let mut hist = HistoryStore::new();
+        hist.push("docker logs -f api");
+        let cmds = CommandIndex::from_parts(
+            ["docker", "docker-proxy", "dockerd"]
+                .into_iter()
+                .map(ToString::to_string),
+            hist.command_frequencies(),
+        );
+
+        let sugg = suggest("docker", 6, Path::new("/"), None, &hist, &cmds, &fs);
+        assert_eq!(
+            sugg,
+            Some(Suggestion {
+                kind: SuggestionKind::HistorySuffix(" logs -f api".to_string()),
+                token_char_range: (0, 6),
+                candidates: Vec::new(),
+            })
+        );
     }
 }

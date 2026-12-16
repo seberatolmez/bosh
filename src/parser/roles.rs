@@ -11,6 +11,8 @@ pub enum ArgRole {
     EditTarget,
     /// Sources must exist; final destination may be new or an existing directory (`cp`, `mv`).
     CopyMove,
+    /// Expects an executable file or directory in command position (e.g. `./script.sh`).
+    Executable,
     /// Final segment is expected to be new; only parent directories may be corrected (`mkdir`, `touch`).
     NewTarget,
     /// Remote or opaque argument; do not touch against local filesystem.

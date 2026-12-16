@@ -263,8 +263,14 @@ fn apply_argument_context(
     let spec = classify_command_with_args(command, preceding_args);
     let positional_index = preceding_args
         .iter()
-        .filter(|arg| !arg.starts_with('-'))
+        .filter(|arg| **arg == "-" || !arg.starts_with('-'))
         .count();
+
+    if matches!(command, "cd" | "pushd") && positional_index >= 1 {
+        ctx.position = TokenPosition::Opaque;
+        ctx.eligible_for_path_fix = false;
+        return;
+    }
 
     let effective_role = if spec.role == ArgRole::CopyMove && positional_index == 0 {
         ArgRole::ExistingPath
@@ -770,5 +776,24 @@ mod tests {
         let ctx = analyze_line(line, 19, base, None);
         assert_eq!(ctx.token, "şişli dosyası");
         assert_eq!(ctx.char_range, (4, 19));
+    }
+
+    #[test]
+    fn limits_cd_and_pushd_to_first_positional_argument() {
+        let base = Path::new("/opt");
+
+        let first = analyze_line("cd ", 3, base, None);
+        assert!(first.eligible_for_path_fix);
+
+        let with_flag = analyze_line("cd -L ", 6, base, None);
+        assert!(with_flag.eligible_for_path_fix);
+
+        let second = analyze_line("cd d ", 5, base, None);
+        assert_eq!(second.position, TokenPosition::Opaque);
+        assert!(!second.eligible_for_path_fix);
+
+        let pushd_second = analyze_line("pushd d extra", 13, base, None);
+        assert_eq!(pushd_second.position, TokenPosition::Opaque);
+        assert!(!pushd_second.eligible_for_path_fix);
     }
 }

@@ -18,6 +18,8 @@ use crate::parser::tokenizer::analyze_line;
 pub enum KeyInput {
     /// Printable Unicode character.
     Char(char),
+    /// Single-line bracketed paste payload.
+    Paste(String),
     /// Return / Enter.
     Enter,
     /// Backspace.
@@ -70,7 +72,10 @@ pub enum EditorOutcome {
         trigger: Vec<u8>,
     },
     /// Handle Ctrl+C interrupt.
-    CtrlC,
+    CtrlC {
+        /// Escape sequence removing ghost text/candidate bar before Bash echoes `^C`.
+        clear_ghost_ansi: String,
+    },
     /// Empty-line Ctrl+D exit.
     Eof,
 }
@@ -133,67 +138,76 @@ impl EditorSession {
         commands: &CommandIndex,
         live_reader: &dyn DirReader,
         tab_reader: &dyn DirReader,
+        prompt_col: usize,
         term_cols: usize,
     ) -> EditorOutcome {
         match key {
             KeyInput::Char(ch) => {
-                self.multi_tab = None;
-                self.history_offset = None;
-                self.buffer.insert_char(*ch);
-                self.refresh_suggestion(cwd, home, history, commands, live_reader);
-                self.redraw(term_cols)
+                let mut tmp = [0_u8; 4];
+                self.handle_insert_str(
+                    ch.encode_utf8(&mut tmp),
+                    cwd,
+                    home,
+                    history,
+                    commands,
+                    live_reader,
+                    prompt_col,
+                    term_cols,
+                )
             }
-            KeyInput::Backspace => {
-                self.multi_tab = None;
-                self.history_offset = None;
-                if self.buffer.backspace() {
-                    self.refresh_suggestion(cwd, home, history, commands, live_reader);
-                    self.redraw(term_cols)
-                } else {
-                    EditorOutcome::Redraw(RenderOutput {
-                        ansi: String::new(),
-                        new_cursor_col: self.rendered_cursor_col,
-                    })
-                }
-            }
-            KeyInput::Delete => {
-                self.multi_tab = None;
-                self.history_offset = None;
-                if self.buffer.delete_char() {
-                    self.refresh_suggestion(cwd, home, history, commands, live_reader);
-                    self.redraw(term_cols)
-                } else {
-                    EditorOutcome::Redraw(RenderOutput {
-                        ansi: String::new(),
-                        new_cursor_col: self.rendered_cursor_col,
-                    })
-                }
-            }
+            KeyInput::Paste(text) => self.handle_insert_str(
+                text,
+                cwd,
+                home,
+                history,
+                commands,
+                live_reader,
+                prompt_col,
+                term_cols,
+            ),
+            KeyInput::Backspace | KeyInput::Delete => self.handle_erase(
+                matches!(key, KeyInput::Backspace),
+                cwd,
+                home,
+                history,
+                commands,
+                live_reader,
+                prompt_col,
+                term_cols,
+            ),
             KeyInput::Left => {
                 self.multi_tab = None;
                 if self.buffer.move_left() {
                     self.refresh_suggestion(cwd, home, history, commands, live_reader);
                 }
-                self.redraw(term_cols)
+                self.redraw(prompt_col, term_cols)
             }
-            KeyInput::Right => {
-                self.handle_right(cwd, home, history, commands, live_reader, term_cols)
-            }
+            KeyInput::Right => self.handle_right(
+                cwd,
+                home,
+                history,
+                commands,
+                live_reader,
+                prompt_col,
+                term_cols,
+            ),
             KeyInput::Home => {
                 self.multi_tab = None;
                 self.buffer.move_home();
                 self.refresh_suggestion(cwd, home, history, commands, live_reader);
-                self.redraw(term_cols)
+                self.redraw(prompt_col, term_cols)
             }
             KeyInput::End => {
                 self.multi_tab = None;
                 self.buffer.move_end();
                 self.refresh_suggestion(cwd, home, history, commands, live_reader);
-                self.redraw(term_cols)
+                self.redraw(prompt_col, term_cols)
             }
-            KeyInput::Up => self.handle_history_up(history, term_cols),
-            KeyInput::Down => self.handle_history_down(history, term_cols),
-            KeyInput::Tab => self.handle_tab(cwd, home, history, commands, tab_reader, term_cols),
+            KeyInput::Up => self.handle_history_up(history, prompt_col, term_cols),
+            KeyInput::Down => self.handle_history_down(history, prompt_col, term_cols),
+            KeyInput::Tab => self.handle_tab(
+                cwd, home, history, commands, tab_reader, prompt_col, term_cols,
+            ),
             KeyInput::Enter => {
                 let clear_ghost_ansi =
                     clear_ghost_only(self.rendered_cursor_col, self.buffer.display_width());
@@ -205,8 +219,10 @@ impl EditorSession {
                 }
             }
             KeyInput::CtrlC => {
+                let clear_ghost_ansi =
+                    clear_ghost_only(self.rendered_cursor_col, self.buffer.display_width());
                 self.reset();
-                EditorOutcome::CtrlC
+                EditorOutcome::CtrlC { clear_ghost_ansi }
             }
             KeyInput::CtrlD => {
                 if self.buffer.is_empty() {
@@ -217,13 +233,65 @@ impl EditorSession {
                     if self.buffer.delete_char() {
                         self.refresh_suggestion(cwd, home, history, commands, live_reader);
                     }
-                    self.redraw(term_cols)
+                    self.redraw(prompt_col, term_cols)
                 }
             }
             KeyInput::RawYield(_) => self.yield_outcome(raw_trigger),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn handle_insert_str(
+        &mut self,
+        text: &str,
+        cwd: &Path,
+        home: Option<&Path>,
+        history: &HistoryStore,
+        commands: &CommandIndex,
+        live_reader: &dyn DirReader,
+        prompt_col: usize,
+        term_cols: usize,
+    ) -> EditorOutcome {
+        self.multi_tab = None;
+        self.history_offset = None;
+        for ch in text.chars() {
+            self.buffer.insert_char(ch);
+        }
+        self.refresh_suggestion(cwd, home, history, commands, live_reader);
+        self.redraw(prompt_col, term_cols)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_erase(
+        &mut self,
+        is_backspace: bool,
+        cwd: &Path,
+        home: Option<&Path>,
+        history: &HistoryStore,
+        commands: &CommandIndex,
+        live_reader: &dyn DirReader,
+        prompt_col: usize,
+        term_cols: usize,
+    ) -> EditorOutcome {
+        self.multi_tab = None;
+        self.history_offset = None;
+        let changed = if is_backspace {
+            self.buffer.backspace()
+        } else {
+            self.buffer.delete_char()
+        };
+        if changed {
+            self.refresh_suggestion(cwd, home, history, commands, live_reader);
+            self.redraw(prompt_col, term_cols)
+        } else {
+            EditorOutcome::Redraw(RenderOutput {
+                ansi: String::new(),
+                new_cursor_col: self.rendered_cursor_col,
+            })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn handle_right(
         &mut self,
         cwd: &Path,
@@ -231,6 +299,7 @@ impl EditorSession {
         history: &HistoryStore,
         commands: &CommandIndex,
         live_reader: &dyn DirReader,
+        prompt_col: usize,
         term_cols: usize,
     ) -> EditorOutcome {
         self.multi_tab = None;
@@ -241,13 +310,13 @@ impl EditorSession {
                     SuggestionKind::HistorySuffix(suffix) => {
                         self.buffer.push_str_end(&suffix);
                         self.refresh_suggestion(cwd, home, history, commands, live_reader);
-                        return self.redraw(term_cols);
+                        return self.redraw(prompt_col, term_cols);
                     }
                     SuggestionKind::TokenCompletion(completion) => {
                         let (start, end) = sugg.token_char_range;
                         self.buffer.replace_char_range(start, end, &completion);
                         self.refresh_suggestion(cwd, home, history, commands, live_reader);
-                        return self.redraw(term_cols);
+                        return self.redraw(prompt_col, term_cols);
                     }
                     SuggestionKind::TypoFix { .. } => {}
                 }
@@ -256,9 +325,10 @@ impl EditorSession {
         if self.buffer.move_right() {
             self.refresh_suggestion(cwd, home, history, commands, live_reader);
         }
-        self.redraw(term_cols)
+        self.redraw(prompt_col, term_cols)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_tab(
         &mut self,
         cwd: &Path,
@@ -266,6 +336,7 @@ impl EditorSession {
         history: &HistoryStore,
         commands: &CommandIndex,
         tab_reader: &dyn DirReader,
+        prompt_col: usize,
         term_cols: usize,
     ) -> EditorOutcome {
         // Cycle through active multi-Tab candidates on 2nd+ Tab press.
@@ -280,7 +351,7 @@ impl EditorSession {
                     mt.token_end = mt.token_start + choice.chars().count();
                     self.current_suggestion = None;
                     self.multi_tab = Some(mt);
-                    return self.redraw(term_cols);
+                    return self.redraw(prompt_col, term_cols);
                 }
             }
         }
@@ -302,6 +373,10 @@ impl EditorSession {
             return self.yield_outcome(b"\t");
         };
 
+        if chosen == self.active_token && sugg.candidates.len() <= 1 {
+            return self.yield_outcome(b"\t");
+        }
+
         let (start, end) = sugg.token_char_range;
         self.buffer.replace_char_range(start, end, &chosen);
         let new_end = start + chosen.chars().count();
@@ -319,14 +394,19 @@ impl EditorSession {
             self.refresh_suggestion(cwd, home, history, commands, tab_reader);
         }
 
-        self.redraw(term_cols)
+        self.redraw(prompt_col, term_cols)
     }
 
-    fn handle_history_up(&mut self, history: &HistoryStore, term_cols: usize) -> EditorOutcome {
+    fn handle_history_up(
+        &mut self,
+        history: &HistoryStore,
+        prompt_col: usize,
+        term_cols: usize,
+    ) -> EditorOutcome {
         self.multi_tab = None;
         let entries = history.entries();
         if entries.is_empty() {
-            return self.redraw(term_cols);
+            return self.redraw(prompt_col, term_cols);
         }
 
         let next_idx = match self.history_offset {
@@ -343,13 +423,18 @@ impl EditorSession {
             self.buffer.set_text(entry);
             self.current_suggestion = None;
         }
-        self.redraw(term_cols)
+        self.redraw(prompt_col, term_cols)
     }
 
-    fn handle_history_down(&mut self, history: &HistoryStore, term_cols: usize) -> EditorOutcome {
+    fn handle_history_down(
+        &mut self,
+        history: &HistoryStore,
+        prompt_col: usize,
+        term_cols: usize,
+    ) -> EditorOutcome {
         self.multi_tab = None;
         let Some(cur) = self.history_offset else {
-            return self.redraw(term_cols);
+            return self.redraw(prompt_col, term_cols);
         };
         let entries = history.entries();
         if cur + 1 < entries.len() {
@@ -364,7 +449,7 @@ impl EditorSession {
             self.buffer.set_text(&draft);
         }
         self.current_suggestion = None;
-        self.redraw(term_cols)
+        self.redraw(prompt_col, term_cols)
     }
 
     fn refresh_suggestion(
@@ -382,7 +467,7 @@ impl EditorSession {
         self.current_suggestion = suggest(&line, cursor, cwd, home, history, commands, reader);
     }
 
-    fn redraw(&mut self, term_cols: usize) -> EditorOutcome {
+    fn redraw(&mut self, prompt_col: usize, term_cols: usize) -> EditorOutcome {
         let candidate_bar = self
             .multi_tab
             .as_ref()
@@ -395,6 +480,7 @@ impl EditorSession {
             &self.active_token,
             self.current_suggestion.as_ref().map(|s| &s.kind),
             candidate_bar,
+            prompt_col,
             term_cols,
         );
         self.rendered_cursor_col = output.new_cursor_col;
@@ -472,7 +558,18 @@ mod tests {
         fs: &dyn DirReader,
     ) {
         for ch in text.chars() {
-            let _ = ed.handle_key(&KeyInput::Char(ch), &[], cwd, None, hist, cmds, fs, fs, 80);
+            let _ = ed.handle_key(
+                &KeyInput::Char(ch),
+                &[],
+                cwd,
+                None,
+                hist,
+                cmds,
+                fs,
+                fs,
+                0,
+                80,
+            );
         }
     }
 
@@ -490,12 +587,34 @@ mod tests {
         type_text(&mut ed, "cd rep", cwd, &hist, &cmds, &fs);
 
         // 1st Tab applies best candidate (`reports/`, sorted before `repos/`).
-        let out1 = ed.handle_key(&KeyInput::Tab, b"\t", cwd, None, &hist, &cmds, &fs, &fs, 80);
+        let out1 = ed.handle_key(
+            &KeyInput::Tab,
+            b"\t",
+            cwd,
+            None,
+            &hist,
+            &cmds,
+            &fs,
+            &fs,
+            0,
+            80,
+        );
         assert!(matches!(out1, EditorOutcome::Redraw(_)));
         assert_eq!(ed.buffer.as_string(), "cd reports/");
 
         // 2nd Tab cycles to `repos/` and opens the candidate bar.
-        let out2 = ed.handle_key(&KeyInput::Tab, b"\t", cwd, None, &hist, &cmds, &fs, &fs, 80);
+        let out2 = ed.handle_key(
+            &KeyInput::Tab,
+            b"\t",
+            cwd,
+            None,
+            &hist,
+            &cmds,
+            &fs,
+            &fs,
+            0,
+            80,
+        );
         match out2 {
             EditorOutcome::Redraw(r) => {
                 assert!(r.ansi.contains("reports/"));
@@ -530,6 +649,7 @@ mod tests {
             &cmds,
             &fs,
             &fs,
+            0,
             80,
         ) {
             EditorOutcome::Submit { line, .. } => assert_eq!(line, "cd reops"),
@@ -547,6 +667,7 @@ mod tests {
             &cmds,
             &fs,
             &fs,
+            0,
             80,
         );
         assert_eq!(ed.buffer.as_string(), "systemctl status nginx");
@@ -554,7 +675,18 @@ mod tests {
         // Tab with no token completion (`git checkout `) yields to Bash.
         let mut ed2 = EditorSession::new();
         type_text(&mut ed2, "git checkout ", cwd, &hist, &cmds, &fs);
-        match ed2.handle_key(&KeyInput::Tab, b"\t", cwd, None, &hist, &cmds, &fs, &fs, 80) {
+        match ed2.handle_key(
+            &KeyInput::Tab,
+            b"\t",
+            cwd,
+            None,
+            &hist,
+            &cmds,
+            &fs,
+            &fs,
+            0,
+            80,
+        ) {
             EditorOutcome::YieldToBash { line, trigger, .. } => {
                 assert_eq!(line, "git checkout ");
                 assert_eq!(trigger, b"\t");
@@ -583,6 +715,7 @@ mod tests {
             &cmds,
             &fs,
             &fs,
+            0,
             80,
         );
         assert_eq!(ed.buffer.as_string(), "pwd");
@@ -595,6 +728,7 @@ mod tests {
             &cmds,
             &fs,
             &fs,
+            0,
             80,
         );
         assert_eq!(ed.buffer.as_string(), "ls -la");
@@ -607,6 +741,7 @@ mod tests {
             &cmds,
             &fs,
             &fs,
+            0,
             80,
         );
         assert_eq!(ed.buffer.as_string(), "pwd");
@@ -619,6 +754,7 @@ mod tests {
             &cmds,
             &fs,
             &fs,
+            0,
             80,
         );
         assert_eq!(ed.buffer.as_string(), "echo draft");
