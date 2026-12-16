@@ -11,6 +11,8 @@ const OSC_BOSH_PREFIX: &[u8] = b"7337;bosh;";
 pub enum ProtocolEvent {
     /// `PROMPT_COMMAND` started preparing a new primary prompt.
     PromptStart,
+    /// `PS1` rendering started (`ps1_start`).
+    Ps1Start,
     /// Bash is ready at a primary prompt (`PS1` completed).
     PromptReady,
     /// Bash started executing a submitted command (`PS0`).
@@ -203,6 +205,7 @@ impl StreamParser {
         }
         match payload {
             "prompt_start" => Some(ProtocolEvent::PromptStart),
+            "ps1_start" => Some(ProtocolEvent::Ps1Start),
             "prompt_ready" => Some(ProtocolEvent::PromptReady),
             "cmd_start" => Some(ProtocolEvent::CmdStart),
             "ps2" => Some(ProtocolEvent::Ps2Prompt),

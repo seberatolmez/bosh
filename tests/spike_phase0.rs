@@ -48,6 +48,7 @@ struct PtyHarness {
     child: Child,
     _home: TempHome,
     transcript: String,
+    read_cursor: usize,
 }
 
 impl PtyHarness {
@@ -92,6 +93,7 @@ impl PtyHarness {
             child,
             _home: home,
             transcript: String::new(),
+            read_cursor: 0,
         })
     }
 
@@ -120,14 +122,17 @@ impl PtyHarness {
         needle: &str,
         timeout: Duration,
     ) -> Result<String, Box<dyn std::error::Error>> {
-        let start_len = self.transcript.len();
+        let start_len = self.read_cursor;
         let deadline = Instant::now() + timeout;
         let mut buf = [0_u8; 4096];
 
         loop {
             if let Some(recent) = self.transcript.get(start_len..) {
-                if recent.contains(needle) {
-                    return Ok(recent.to_string());
+                if let Some(rel_idx) = recent.find(needle) {
+                    let match_end = start_len + rel_idx + needle.len();
+                    let matched = self.transcript.get(start_len..match_end).unwrap_or(recent);
+                    self.read_cursor = match_end;
+                    return Ok(matched.to_string());
                 }
             }
 

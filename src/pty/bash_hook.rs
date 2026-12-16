@@ -64,6 +64,7 @@ fi
 bind 'set enable-bracketed-paste on' 2>/dev/null || true
 
 __bosh_nonce='{nonce}'
+__bosh_ps1_start_tag='\[\e]7337;bosh;{nonce};ps1_start\a\]'
 __bosh_ready_tag='\[\e]7337;bosh;{nonce};prompt_ready\a\]'
 __bosh_ps2_tag='\[\e]7337;bosh;{nonce};ps2\a\]'
 
@@ -71,7 +72,7 @@ __bosh_prompt_cmd() {{
     printf '\033]7337;bosh;%s;prompt_start\007' "$__bosh_nonce"
     case "${{PS1:-}}" in
         *";$__bosh_nonce;prompt_ready"*) ;;
-        *) PS1="${{PS1:-}}$__bosh_ready_tag" ;;
+        *) PS1="$__bosh_ps1_start_tag${{PS1:-}}$__bosh_ready_tag" ;;
     esac
     case "${{PS2:-}}" in
         *";$__bosh_nonce;ps2"*) ;;

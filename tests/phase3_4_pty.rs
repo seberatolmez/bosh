@@ -1,0 +1,372 @@
+//! Phase 3 & 4 Linux PTY hardening tests:
+//! `mkdir` `NewTarget` guard, alt-screen & silent password passthrough,
+//! type-ahead safety, `tmux` pane isolation (`BOSH_PTY`), and `SIGHUP` exit.
+
+#![cfg(target_os = "linux")]
+#![allow(clippy::missing_errors_doc)]
+
+use std::fs;
+use std::io;
+use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+use nix::pty::openpty;
+use nix::unistd::{dup2, setsid, write};
+
+nix::ioctl_write_int_bad!(p34_tiocsctty, nix::libc::TIOCSCTTY);
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+struct TempWorkspace {
+    root: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(tag: &str) -> io::Result<Self> {
+        let root = std::env::temp_dir().join(format!("bosh_p34_{}_{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("home"))?;
+        fs::write(root.join("home/.bashrc"), "PS1='P34> '\n")?;
+        Ok(Self { root })
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
+    fn work(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+struct PtySession {
+    master: Option<OwnedFd>,
+    child: Child,
+    ws: TempWorkspace,
+    transcript: String,
+    read_cursor: usize,
+}
+
+impl PtySession {
+    #[allow(unsafe_code)]
+    fn spawn(tag: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let ws = TempWorkspace::new(tag)?;
+        let pty = openpty(None, None)?;
+        let slave_raw = pty.slave.as_raw_fd();
+        let master_raw = pty.master.as_raw_fd();
+
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bosh"));
+        cmd.current_dir(ws.work())
+            .env("HOME", ws.home())
+            .env("TERM", "xterm-256color")
+            .env_remove("BOSH_PTY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        // SAFETY: `setsid`, `ioctl(TIOCSCTTY)`, `dup2`, and `close` are async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                let _ = setsid();
+                let _ = p34_tiocsctty(slave_raw, 0);
+                let _ = dup2(slave_raw, nix::libc::STDIN_FILENO);
+                let _ = dup2(slave_raw, nix::libc::STDOUT_FILENO);
+                let _ = dup2(slave_raw, nix::libc::STDERR_FILENO);
+                if slave_raw > 2 {
+                    let _ = nix::libc::close(slave_raw);
+                }
+                if master_raw > 2 {
+                    let _ = nix::libc::close(master_raw);
+                }
+                Ok(())
+            });
+        }
+
+        let child = cmd.spawn()?;
+        drop(pty.slave);
+
+        Ok(Self {
+            master: Some(pty.master),
+            child,
+            ws,
+            transcript: String::new(),
+            read_cursor: 0,
+        })
+    }
+
+    fn send(&self, bytes: &[u8]) -> io::Result<()> {
+        let Some(master) = self.master.as_ref() else {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "master closed"));
+        };
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            match write(master.as_fd(), rest) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "short write to test PTY",
+                    ));
+                }
+                Ok(n) => {
+                    rest = rest.get(n..).unwrap_or_default();
+                }
+                Err(nix::errno::Errno::EINTR) => {}
+                Err(err) => return Err(io::Error::from(err)),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_until(
+        &mut self,
+        needle: &str,
+        timeout: Duration,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let start_len = self.read_cursor;
+        let deadline = Instant::now() + timeout;
+        let mut buf = [0_u8; 4096];
+
+        loop {
+            if let Some(recent) = self.transcript.get(start_len..) {
+                if let Some(rel_idx) = recent.find(needle) {
+                    let match_end = start_len + rel_idx + needle.len();
+                    let matched = self.transcript.get(start_len..match_end).unwrap_or(recent);
+                    self.read_cursor = match_end;
+                    return Ok(matched.to_string());
+                }
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                let recent = self.transcript.get(start_len..).unwrap_or_default();
+                return Err(format!("timeout waiting for '{needle}'; recent:\n{recent:?}").into());
+            }
+
+            let Some(master) = self.master.as_ref() else {
+                return Err("master fd closed".into());
+            };
+            let rem_ms =
+                u16::try_from(deadline.saturating_duration_since(now).as_millis().min(200))
+                    .unwrap_or(200);
+            let mut fds = [PollFd::new(master.as_fd(), PollFlags::POLLIN)];
+            match poll(&mut fds, PollTimeout::from(rem_ms)) {
+                Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
+                Ok(_) => {}
+                Err(err) => return Err(Box::new(io::Error::from(err))),
+            }
+
+            let revents = fds
+                .first()
+                .and_then(|p| p.revents())
+                .unwrap_or_else(PollFlags::empty);
+
+            if revents.contains(PollFlags::POLLIN) {
+                match nix::unistd::read(master.as_raw_fd(), &mut buf) {
+                    Ok(0) | Err(nix::errno::Errno::EIO) => break,
+                    Ok(n) => {
+                        if let Some(chunk) = buf.get(..n) {
+                            self.transcript.push_str(&String::from_utf8_lossy(chunk));
+                        }
+                    }
+                    Err(nix::errno::Errno::EINTR) => {}
+                    Err(err) => return Err(Box::new(io::Error::from(err))),
+                }
+            } else if revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
+                break;
+            }
+        }
+
+        let recent = self.transcript.get(start_len..).unwrap_or_default();
+        Err(format!("EOF before '{needle}'; recent:\n{recent:?}").into())
+    }
+
+    fn exit_cleanly(mut self) -> TestResult {
+        self.send(b"exit 0\r")?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                assert!(status.success(), "bosh exited with {status}");
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                return Err("timed out waiting for bosh to exit".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[test]
+fn mkdir_fixes_parent_typo_without_rewriting_new_target() -> TestResult {
+    let mut s = PtySession::spawn("mkdir_guard")?;
+    fs::create_dir_all(s.ws.work().join("dspace9/repos"))?;
+    s.read_until("P34> ", Duration::from_secs(5))?;
+
+    // `reops` is the new directory being created; only `dsoace9` should be corrected.
+    s.send(b"mkdir dsoace9/reops\t\r")?;
+    s.read_until("P34> ", Duration::from_secs(5))?;
+
+    assert!(
+        s.ws.work().join("dspace9/reops").is_dir(),
+        "expected dspace9/reops to be created"
+    );
+
+    s.exit_cleanly()
+}
+
+#[test]
+fn alt_screen_and_silent_password_prompt_pass_through_cleanly() -> TestResult {
+    let mut s = PtySession::spawn("alt_pw")?;
+    fs::create_dir_all(s.ws.work().join("dspace9"))?;
+    s.read_until("P34> ", Duration::from_secs(5))?;
+
+    s.send(b"printf '\\033[?1049hALT_BODY\\033[?1049l\\n'\r")?;
+    let alt_out = s.read_until("P34> ", Duration::from_secs(5))?;
+    assert!(alt_out.contains("ALT_BODY"), "got: {alt_out:?}");
+
+    s.send(b"read -s -p 'PW:' pw; printf ' GOT=%s\\n' \"$pw\"\r")?;
+    s.read_until("\r\nPW:", Duration::from_secs(5))?;
+    s.send(b"s3cr3t!\r")?;
+    let secret_out = s.read_until("P34> ", Duration::from_secs(5))?;
+    assert!(secret_out.contains("GOT=s3cr3t!"), "got: {secret_out:?}");
+    let before_got = secret_out.split("GOT=").next().unwrap_or("");
+    assert!(
+        !before_got.contains("s3cr3t!"),
+        "password was echoed before GOT=: {secret_out:?}"
+    );
+
+    // Verify Prompt mode resumes cleanly after alt-screen & silent read.
+    s.send(b"cd dsoace9\t\r")?;
+    let cd_out = s.read_until("P34> ", Duration::from_secs(5))?;
+    s.send(b"pwd\r")?;
+    let pwd_out = s.read_until("P34> ", Duration::from_secs(5))?;
+    assert!(
+        pwd_out.contains("dspace9"),
+        "cd_out={cd_out:?}\npwd_out={pwd_out:?}"
+    );
+
+    s.exit_cleanly()
+}
+
+#[test]
+fn type_ahead_during_running_command_never_corrupts_next_prompt() -> TestResult {
+    let mut s = PtySession::spawn("type_ahead")?;
+    fs::create_dir_all(s.ws.work().join("dspace9"))?;
+    s.read_until("P34> ", Duration::from_secs(5))?;
+
+    s.send(b"sleep 0.15; echo SLEEP_DONE\r")?;
+    std::thread::sleep(Duration::from_millis(30));
+    s.send(b"printf 'TYPE_%s\\n' AHEAD\r")?;
+
+    let out = s.read_until("SLEEP_DONE", Duration::from_secs(5))?;
+    assert!(out.contains("SLEEP_DONE"), "got: {out:?}");
+    let type_out = s.read_until("TYPE_AHEAD", Duration::from_secs(5))?;
+    assert!(type_out.contains("TYPE_AHEAD"), "got: {type_out:?}");
+    s.read_until("P34> ", Duration::from_secs(5))?;
+
+    // Next prompt after type-ahead command finishes returns cleanly to Prompt mode.
+    s.send(b"cd dsoace9\t\r")?;
+    s.read_until("P34> ", Duration::from_secs(5))?;
+    s.send(b"pwd\r")?;
+    let pwd_out = s.read_until("P34> ", Duration::from_secs(5))?;
+    assert!(pwd_out.contains("dspace9"), "got: {pwd_out:?}");
+
+    s.exit_cleanly()
+}
+
+#[test]
+fn tmux_new_pane_launches_bosh_with_distinct_pty() -> TestResult {
+    let mut s = PtySession::spawn("tmux_pane")?;
+    s.read_until("P34> ", Duration::from_secs(5))?;
+
+    let bosh_bin = env!("CARGO_BIN_EXE_bosh");
+    let mux_out = s.ws.work().join("mux.out");
+    let cmd = format!(
+        "echo OUTER_PTY=$BOSH_PTY; tmux -f /dev/null new-session -d -s bosh_mux_{} \"{}\"\r",
+        std::process::id(),
+        bosh_bin
+    );
+    s.send(cmd.as_bytes())?;
+    let outer_out = s.read_until("P34> ", Duration::from_secs(5))?;
+    assert!(
+        outer_out.contains("OUTER_PTY=/dev/pts/"),
+        "got: {outer_out:?}"
+    );
+
+    // Give tmux a moment to initialize inner bosh, then run a command inside the tmux pane.
+    std::thread::sleep(Duration::from_millis(300));
+    let send_cmd = format!(
+        "tmux send-keys -t bosh_mux_{} 'printf \"INNER_PTY=%s\\n\" \"$BOSH_PTY\" > \"{}\"; exit 0' C-m\r",
+        std::process::id(),
+        mux_out.display()
+    );
+    s.send(send_cmd.as_bytes())?;
+    s.read_until("P34> ", Duration::from_secs(5))?;
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut inner_content = String::new();
+    while Instant::now() < deadline {
+        if let Ok(content) = fs::read_to_string(&mux_out) {
+            if content.contains("INNER_PTY=/dev/pts/") {
+                inner_content = content;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+
+    let cleanup = format!(
+        "tmux kill-session -t bosh_mux_{} 2>/dev/null || true\r",
+        std::process::id()
+    );
+    s.send(cleanup.as_bytes())?;
+    s.read_until("P34> ", Duration::from_secs(5))?;
+
+    assert!(
+        inner_content.contains("INNER_PTY=/dev/pts/"),
+        "expected inner tmux bosh pane to export BOSH_PTY, got: {inner_content:?}"
+    );
+
+    s.exit_cleanly()
+}
+
+#[test]
+fn closing_master_pty_propagates_sighup_and_exits_cleanly() -> TestResult {
+    let mut s = PtySession::spawn("sighup")?;
+    s.read_until("P34> ", Duration::from_secs(5))?;
+
+    // Drop master fd to simulate SSH disconnect (hangup).
+    drop(s.master.take());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut exited = false;
+    while Instant::now() < deadline {
+        if s.child.try_wait()?.is_some() {
+            exited = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(exited, "expected bosh to exit cleanly after PTY hangup");
+    Ok(())
+}

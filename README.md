@@ -33,6 +33,23 @@ Static Linux (`musl`) release build:
 docker run --rm -v "${PWD}:/workspace" bosh-dev bash -c "cargo build --release --target x86_64-unknown-linux-musl"
 ```
 
-## Usage Concept (Opt-in)
+## Installing on a Linux VM
 
-Run `bosh` inside an interactive Linux VM session to wrap `/bin/bash`. On non-TTY invocations (`scp`, `rsync`, `ansible`, `ssh vm 'cmd'`), `-c` commands, or Bash versions older than `4.4`, `bosh` transparently delegates directly to `/bin/bash`.
+1. Build the static `x86_64-unknown-linux-musl` binary and copy it to your VM (no root required):
+
+```bash
+scp target/x86_64-unknown-linux-musl/release/bosh user@vm:~/.local/bin/bosh
+ssh user@vm "chmod +x ~/.local/bin/bosh"
+```
+
+2. Run `bosh` opt-in whenever you enter an interactive VM session (ensure `~/.local/bin` is on your `PATH`).
+
+   If you want it to launch automatically only for interactive SSH logins without affecting `scp`, `rsync`, `ansible`, or `tmux` panes, you can add this guarded snippet to the end of `~/.bashrc`:
+
+```bash
+if [ -t 0 ] && [ -t 1 ] && [ "${BOSH_PTY:-}" != "$(tty 2>/dev/null)" ] && command -v bosh >/dev/null 2>&1; then
+    exec bosh
+fi
+```
+
+On non-TTY invocations (`scp`, `rsync`, `ansible`, `ssh vm 'cmd'`), `-c` commands, or Bash versions older than `4.4`, `bosh` transparently delegates directly to `/bin/bash`.

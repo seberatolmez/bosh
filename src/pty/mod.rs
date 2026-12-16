@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::pty::openpty;
 use nix::sys::memfd::{memfd_create, MemFdCreateFlag};
-use nix::sys::signal::{killpg, sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
+use nix::sys::signal::{kill, killpg, sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
 use nix::sys::termios::{cfmakeraw, tcgetattr, tcsetattr, SetArg, Termios};
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{dup2, execve, fork, lseek, setsid, ttyname, write, ForkResult, Pid, Whence};
@@ -30,7 +30,9 @@ use crate::fs_cache::{AsyncDirCache, LIVE_READ_TIMEOUT, TAB_READ_TIMEOUT};
 use crate::protocol::{ParsedChunk, ProtocolEvent, StreamParser};
 
 const BASH_BIN: &str = "/bin/bash";
-const SUBMIT_TIMEOUT: Duration = Duration::from_millis(150);
+const SUBMIT_TIMEOUT: Duration = Duration::from_millis(400);
+const PS1_BUFFER_TIMEOUT: Duration = Duration::from_millis(30);
+const MAX_PS1_BUF: usize = 4096;
 const POLL_IDLE_MS: u16 = 100;
 const POLL_SUBMIT_MS: u16 = 25;
 const DEFAULT_TERM_COLS: usize = 80;
@@ -459,7 +461,8 @@ fn spawn_child_bash(
 struct SessionCtx {
     state: WrapperState,
     alt_screen: bool,
-    type_ahead_pending: bool,
+    ps1_buffer_deadline: Option<Instant>,
+    ps1_buf: Vec<u8>,
     child_pid: Pid,
     cwd: PathBuf,
     home_dir: Option<PathBuf>,
@@ -486,7 +489,8 @@ impl SessionCtx {
         Self {
             state: WrapperState::Passthrough,
             alt_screen: false,
-            type_ahead_pending: false,
+            ps1_buffer_deadline: None,
+            ps1_buf: Vec::new(),
             child_pid,
             cwd,
             home_dir,
@@ -540,15 +544,24 @@ fn event_loop(
     let mut buf = [0_u8; 4096];
 
     loop {
-        handle_pending_signals(&mut ctx, stdin.as_fd(), master, child_pid);
+        if handle_pending_signals(&mut ctx, stdin.as_fd(), master, child_pid) {
+            break;
+        }
 
         if let WrapperState::Submitting { deadline } = ctx.state {
             if Instant::now() >= deadline {
                 ctx.state = WrapperState::Passthrough;
             }
         }
+        if let Some(deadline) = ctx.ps1_buffer_deadline {
+            if Instant::now() >= deadline {
+                flush_ps1_buffer(&mut ctx, &mut stdout)?;
+            }
+        }
 
-        let timeout_ms = if matches!(ctx.state, WrapperState::Submitting { .. }) {
+        let timeout_ms = if matches!(ctx.state, WrapperState::Submitting { .. })
+            || ctx.ps1_buffer_deadline.is_some()
+        {
             POLL_SUBMIT_MS
         } else {
             POLL_IDLE_MS
@@ -576,15 +589,27 @@ fn event_loop(
         if stdin_revents.contains(PollFlags::POLLIN) {
             let mut stdin_handle = stdin.lock();
             match stdin_handle.read(&mut buf) {
-                Ok(0) => {}
+                Ok(0) => {
+                    forward_hangup(child_pid);
+                    break;
+                }
                 Ok(n) => {
                     if let Some(chunk) = buf.get(..n) {
                         process_stdin_bytes(&mut ctx, chunk, master, &mut stdout)?;
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) if err.raw_os_error() == Some(nix::libc::EIO) => {
+                    forward_hangup(child_pid);
+                    break;
+                }
                 Err(err) => return Err(err),
             }
+        }
+
+        if stdin_revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
+            forward_hangup(child_pid);
+            break;
         }
 
         if master_revents.contains(PollFlags::POLLIN) {
@@ -608,21 +633,29 @@ fn event_loop(
     wait_child_exit(child_pid)
 }
 
+fn forward_hangup(child_pid: Pid) {
+    let _ = killpg(child_pid, Signal::SIGHUP);
+    let _ = kill(child_pid, Signal::SIGHUP);
+}
+
 fn handle_pending_signals(
     ctx: &mut SessionCtx,
     stdin: BorrowedFd<'_>,
     master: BorrowedFd<'_>,
     child_pid: Pid,
-) {
+) -> bool {
     if SIGWINCH_FLAG.swap(false, Ordering::SeqCst) {
         ctx.term_cols = sync_winsize(stdin, master);
     }
     if SIGHUP_FLAG.swap(false, Ordering::SeqCst) {
-        let _ = killpg(child_pid, Signal::SIGHUP);
+        forward_hangup(child_pid);
+        return true;
     }
     if SIGTERM_FLAG.swap(false, Ordering::SeqCst) {
         let _ = killpg(child_pid, Signal::SIGTERM);
+        let _ = kill(child_pid, Signal::SIGTERM);
     }
+    false
 }
 
 fn process_stdin_bytes(
@@ -632,9 +665,6 @@ fn process_stdin_bytes(
     stdout: &mut io::Stdout,
 ) -> io::Result<()> {
     if ctx.state != WrapperState::Prompt {
-        if matches!(ctx.state, WrapperState::Passthrough) && !ctx.alt_screen {
-            ctx.type_ahead_pending = true;
-        }
         return write_all_fd(master, bytes);
     }
 
@@ -758,7 +788,6 @@ fn submit_line_to_bash(
         write_all_fd(master, &payload)?;
     }
 
-    ctx.type_ahead_pending = false;
     ctx.state = WrapperState::Submitting {
         deadline: Instant::now() + SUBMIT_TIMEOUT,
     };
@@ -796,10 +825,10 @@ fn yield_to_bash(
     Ok(())
 }
 
-fn process_master_bytes(
+fn process_master_bytes<W: io::Write>(
     ctx: &mut SessionCtx,
     bytes: &[u8],
-    stdout: &mut io::Stdout,
+    stdout: &mut W,
 ) -> io::Result<()> {
     if ctx.state == WrapperState::DegradedPassthrough {
         stdout.write_all(bytes)?;
@@ -810,10 +839,10 @@ fn process_master_bytes(
     apply_parsed_chunk(ctx, &parsed, stdout)
 }
 
-fn apply_parsed_chunk(
+fn apply_parsed_chunk<W: io::Write>(
     ctx: &mut SessionCtx,
     parsed: &ParsedChunk,
-    stdout: &mut io::Stdout,
+    stdout: &mut W,
 ) -> io::Result<()> {
     let mut visible_start = 0_usize;
 
@@ -822,6 +851,7 @@ fn apply_parsed_chunk(
             ProtocolEvent::AltScreenEntered => ctx.alt_screen = true,
             ProtocolEvent::AltScreenExited => ctx.alt_screen = false,
             ProtocolEvent::UnsupportedBash(ver) => {
+                flush_ps1_buffer(ctx, stdout)?;
                 flush_range(&parsed.visible, visible_start..parsed.visible.len(), stdout)?;
                 let notice = format!(
                     "\r\nbosh: Bash {ver} detected (requires 4.4+); running in passthrough mode.\r\n"
@@ -836,6 +866,21 @@ fn apply_parsed_chunk(
                     // Swallow Bash's re-echo of the submitted command before this marker.
                     visible_start = offset;
                     ctx.state = WrapperState::Passthrough;
+                } else if ctx.state == WrapperState::Prompt {
+                    // Buffered type-ahead executed immediately by Bash.
+                    ctx.editor.reset();
+                    ctx.state = WrapperState::Passthrough;
+                }
+            }
+            ProtocolEvent::Ps1Start => {
+                if !matches!(ctx.state, WrapperState::Submitting { .. })
+                    && !ctx.alt_screen
+                    && ctx.ps1_buffer_deadline.is_none()
+                {
+                    // Flush any pre-PS1 output before starting atomic PS1 buffering.
+                    flush_range(&parsed.visible, visible_start..offset, stdout)?;
+                    visible_start = offset;
+                    ctx.ps1_buffer_deadline = Some(Instant::now() + PS1_BUFFER_TIMEOUT);
                 }
             }
             ProtocolEvent::PromptReady => {
@@ -852,20 +897,34 @@ fn apply_parsed_chunk(
         return Ok(());
     }
 
-    if ctx.state == WrapperState::Prompt && !parsed.visible.is_empty() {
+    if ctx.state == WrapperState::Prompt && has_non_readline_setup_bytes(&parsed.visible) {
         // Unexpected child output while idle at prompt (e.g. background job or delayed type-ahead).
         ctx.editor.reset();
         ctx.state = WrapperState::Passthrough;
     }
 
-    flush_range(&parsed.visible, visible_start..parsed.visible.len(), stdout)?;
+    let has_prompt_ready = parsed
+        .events_with_offsets()
+        .last()
+        .is_some_and(|(ev, _)| *ev == ProtocolEvent::PromptReady);
 
-    // Determine final state after processing all events in this chunk.
+    if ctx.ps1_buffer_deadline.is_some() && !has_prompt_ready {
+        if let Some(slice) = parsed.visible.get(visible_start..) {
+            if ctx.ps1_buf.len() + slice.len() <= MAX_PS1_BUF {
+                ctx.ps1_buf.extend_from_slice(slice);
+                return Ok(());
+            }
+        }
+        flush_ps1_buffer(ctx, stdout)?;
+    }
+
+    // Transition to Prompt BEFORE flushing visible PS1 bytes so the prompt never
+    // appears on stdout while the wrapper is still in Passthrough.
     if let Some((last_event, last_offset)) = parsed.events_with_offsets().last() {
         if *last_event == ProtocolEvent::PromptReady && !ctx.alt_screen {
-            let trailing_bytes = parsed.visible.len().saturating_sub(last_offset);
-            if ctx.type_ahead_pending || trailing_bytes > 0 {
-                ctx.type_ahead_pending = false;
+            let trailing = parsed.visible.get(last_offset..).unwrap_or(&[]);
+            if has_non_readline_setup_bytes(trailing) {
+                // Bash already echoed type-ahead bytes right after PS1.
                 ctx.state = WrapperState::Passthrough;
             } else {
                 ctx.refresh_cwd();
@@ -875,13 +934,26 @@ fn apply_parsed_chunk(
         }
     }
 
+    flush_ps1_buffer(ctx, stdout)?;
+    flush_range(&parsed.visible, visible_start..parsed.visible.len(), stdout)?;
+
     Ok(())
 }
 
-fn flush_range(
+fn flush_ps1_buffer<W: io::Write>(ctx: &mut SessionCtx, stdout: &mut W) -> io::Result<()> {
+    ctx.ps1_buffer_deadline = None;
+    if !ctx.ps1_buf.is_empty() {
+        stdout.write_all(&ctx.ps1_buf)?;
+        stdout.flush()?;
+        ctx.ps1_buf.clear();
+    }
+    Ok(())
+}
+
+fn flush_range<W: io::Write>(
     bytes: &[u8],
     range: std::ops::Range<usize>,
-    stdout: &mut io::Stdout,
+    stdout: &mut W,
 ) -> io::Result<()> {
     if let Some(slice) = bytes.get(range) {
         if !slice.is_empty() {
@@ -946,6 +1018,82 @@ fn wait_child_exit(child_pid: Pid) -> io::Result<u8> {
     }
 }
 
+/// Returns `true` if `bytes` contains anything other than benign Readline
+/// prompt-setup sequences (`\e[K`, `\e[?2004h`, `\e[?2004l`, `\r`).
+fn has_non_readline_setup_bytes(mut bytes: &[u8]) -> bool {
+    while !bytes.is_empty() {
+        if let Some(rest) = bytes.strip_prefix(b"\x1b[K") {
+            bytes = rest;
+        } else if let Some(rest) = bytes.strip_prefix(b"\x1b[?2004h") {
+            bytes = rest;
+        } else if let Some(rest) = bytes.strip_prefix(b"\x1b[?2004l") {
+            bytes = rest;
+        } else if let Some(rest) = bytes.strip_prefix(b"\r") {
+            bytes = rest;
+        } else {
+            return true;
+        }
+    }
+    false
+}
+
 fn invalid_nul(err: std::ffi::NulError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, err)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_ctx(nonce: &str) -> SessionCtx {
+        SessionCtx::new(nix::unistd::getpid(), nonce.to_string(), 80)
+    }
+
+    #[test]
+    fn unsupported_bash_transitions_to_permanent_degraded_passthrough() {
+        let mut ctx = test_ctx("n1");
+        let mut out = Vec::new();
+        let data = b"\x1b]7337;bosh;n1;unsupported_bash;4.2.46\x07$ ";
+        assert!(process_master_bytes(&mut ctx, data, &mut out).is_ok());
+        assert_eq!(ctx.state, WrapperState::DegradedPassthrough);
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("4.2.46"));
+
+        // Subsequent prompt_ready markers never leave DegradedPassthrough.
+        out.clear();
+        let next = b"\x1b]7337;bosh;n1;prompt_ready\x07";
+        assert!(process_master_bytes(&mut ctx, next, &mut out).is_ok());
+        assert_eq!(ctx.state, WrapperState::DegradedPassthrough);
+        assert_eq!(out, next);
+    }
+
+    #[test]
+    fn trailing_type_ahead_after_prompt_ready_stays_passthrough() {
+        let mut ctx = test_ctx("n2");
+        let mut out = Vec::new();
+
+        // Alt screen blocks Prompt entry until AltScreenExited.
+        let enter_alt = b"\x1b[?1049h\x1b]7337;bosh;n2;prompt_ready\x07";
+        assert!(process_master_bytes(&mut ctx, enter_alt, &mut out).is_ok());
+        assert!(ctx.alt_screen);
+        assert_eq!(ctx.state, WrapperState::Passthrough);
+
+        let exit_alt = b"\x1b[?1049l\x1b]7337;bosh;n2;prompt_ready\x07";
+        assert!(process_master_bytes(&mut ctx, exit_alt, &mut out).is_ok());
+        assert!(!ctx.alt_screen);
+        assert_eq!(ctx.state, WrapperState::Prompt);
+
+        // Trailing bytes right after PromptReady mean Bash echoed type-ahead: stay Passthrough.
+        let with_trailing = b"\x1b]7337;bosh;n2;prompt_ready\x07ls";
+        assert!(process_master_bytes(&mut ctx, with_trailing, &mut out).is_ok());
+        assert_eq!(ctx.state, WrapperState::Passthrough);
+
+        // Clean PromptReady with no trailing bytes enters Prompt; delayed output drops back.
+        let clean = b"\x1b]7337;bosh;n2;prompt_ready\x07";
+        assert!(process_master_bytes(&mut ctx, clean, &mut out).is_ok());
+        assert_eq!(ctx.state, WrapperState::Prompt);
+
+        assert!(process_master_bytes(&mut ctx, b"bg_output\n", &mut out).is_ok());
+        assert_eq!(ctx.state, WrapperState::Passthrough);
+    }
 }
