@@ -620,14 +620,14 @@ mod tests {
 
         let mut fs = MockDirReader::new();
         fs.insert(
-            "/home/berat",
+            "/home/user",
             &[("my docs", true)],
             SnapshotCompleteness::Complete,
         );
         let res = resolve_path_candidates(
             "~/my ",
             Path::new("/opt"),
-            Some(Path::new("/home/berat")),
+            Some(Path::new("/home/user")),
             ArgRole::ExistingDir,
             &fs,
             DEFAULT_BEAM_WIDTH,

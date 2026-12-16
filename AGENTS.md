@@ -1,6 +1,6 @@
 # AGENTS.md — `bosh`
 
-**bosh** (*Berat Ölmez Shell*), Linux VM'ler için tek static binary (`musl`) olarak derlenen, mevcut `/bin/bash` oturumunu bozmadan saran, yazarken canlı soluk öneri ve orta dizin dahil typo-tolerant tamamlama sağlayan hafif bir PTY shell wrapper'dır.
+**bosh**, Linux VM'ler için tek static binary (`musl`) olarak derlenen, mevcut `/bin/bash` oturumunu bozmadan saran, yazarken canlı soluk öneri ve orta dizin dahil typo-tolerant tamamlama sağlayan hafif bir PTY shell wrapper'dır.
 
 ## Modül Haritası
 

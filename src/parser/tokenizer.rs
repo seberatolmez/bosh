@@ -710,7 +710,7 @@ mod tests {
     #[test]
     fn tracks_chained_cd_virtual_cwd() {
         let base = Path::new("/opt");
-        let home = Path::new("/home/berat");
+        let home = Path::new("/home/user");
 
         let ctx = analyze_line("cd dspace9 && cat confg", 23, base, Some(home));
         assert_eq!(ctx.virtual_cwd, PathBuf::from("/opt/dspace9"));
