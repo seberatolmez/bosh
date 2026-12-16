@@ -1,0 +1,287 @@
+//! End-to-end Linux PTY integration tests for Phase 2 live completion and typo fixing.
+
+#![cfg(target_os = "linux")]
+#![allow(clippy::missing_errors_doc)]
+
+use std::fs;
+use std::io;
+use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+use nix::pty::openpty;
+use nix::unistd::{dup2, setsid, write};
+
+nix::ioctl_write_int_bad!(p2_tiocsctty, nix::libc::TIOCSCTTY);
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+struct TempWorkspace {
+    root: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(tag: &str) -> io::Result<Self> {
+        let root = std::env::temp_dir().join(format!("bosh_p2_{}_{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("home"))?;
+        fs::write(root.join("home/.bashrc"), "PS1='P2> '\n")?;
+        Ok(Self { root })
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
+    fn work(&self) -> &Path {
+        &self.root
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+struct PtySession {
+    master: OwnedFd,
+    child: Child,
+    ws: TempWorkspace,
+    transcript: String,
+}
+
+impl PtySession {
+    #[allow(unsafe_code)]
+    fn spawn(tag: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        let ws = TempWorkspace::new(tag)?;
+        let pty = openpty(None, None)?;
+        let slave_raw = pty.slave.as_raw_fd();
+        let master_raw = pty.master.as_raw_fd();
+
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bosh"));
+        cmd.current_dir(ws.work())
+            .env("HOME", ws.home())
+            .env("TERM", "xterm-256color")
+            .env_remove("BOSH_PTY")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        // SAFETY: `setsid`, `ioctl(TIOCSCTTY)`, `dup2`, and `close` are async-signal-safe.
+        unsafe {
+            cmd.pre_exec(move || {
+                let _ = setsid();
+                let _ = p2_tiocsctty(slave_raw, 0);
+                let _ = dup2(slave_raw, nix::libc::STDIN_FILENO);
+                let _ = dup2(slave_raw, nix::libc::STDOUT_FILENO);
+                let _ = dup2(slave_raw, nix::libc::STDERR_FILENO);
+                if slave_raw > 2 {
+                    let _ = nix::libc::close(slave_raw);
+                }
+                if master_raw > 2 {
+                    let _ = nix::libc::close(master_raw);
+                }
+                Ok(())
+            });
+        }
+
+        let child = cmd.spawn()?;
+        drop(pty.slave);
+
+        Ok(Self {
+            master: pty.master,
+            child,
+            ws,
+            transcript: String::new(),
+        })
+    }
+
+    fn send(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            match write(self.master.as_fd(), rest) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "short write to test PTY",
+                    ));
+                }
+                Ok(n) => {
+                    rest = rest.get(n..).unwrap_or_default();
+                }
+                Err(nix::errno::Errno::EINTR) => {}
+                Err(err) => return Err(io::Error::from(err)),
+            }
+        }
+        Ok(())
+    }
+
+    fn read_until(
+        &mut self,
+        needle: &str,
+        timeout: Duration,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let start_len = self.transcript.len();
+        let deadline = Instant::now() + timeout;
+        let mut buf = [0_u8; 4096];
+
+        loop {
+            if let Some(recent) = self.transcript.get(start_len..) {
+                if recent.contains(needle) {
+                    return Ok(recent.to_string());
+                }
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                let recent = self.transcript.get(start_len..).unwrap_or_default();
+                return Err(format!("timeout waiting for '{needle}'; recent:\n{recent:?}").into());
+            }
+
+            let rem_ms =
+                u16::try_from(deadline.saturating_duration_since(now).as_millis().min(200))
+                    .unwrap_or(200);
+            let mut fds = [PollFd::new(self.master.as_fd(), PollFlags::POLLIN)];
+            match poll(&mut fds, PollTimeout::from(rem_ms)) {
+                Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
+                Ok(_) => {}
+                Err(err) => return Err(Box::new(io::Error::from(err))),
+            }
+
+            let revents = fds
+                .first()
+                .and_then(|p| p.revents())
+                .unwrap_or_else(PollFlags::empty);
+
+            if revents.contains(PollFlags::POLLIN) {
+                match nix::unistd::read(self.master.as_raw_fd(), &mut buf) {
+                    Ok(0) | Err(nix::errno::Errno::EIO) => break,
+                    Ok(n) => {
+                        if let Some(chunk) = buf.get(..n) {
+                            self.transcript.push_str(&String::from_utf8_lossy(chunk));
+                        }
+                    }
+                    Err(nix::errno::Errno::EINTR) => {}
+                    Err(err) => return Err(Box::new(io::Error::from(err))),
+                }
+            } else if revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
+                break;
+            }
+        }
+
+        let recent = self.transcript.get(start_len..).unwrap_or_default();
+        Err(format!("EOF before '{needle}'; recent:\n{recent:?}").into())
+    }
+
+    fn exit_cleanly(mut self) -> TestResult {
+        self.send(b"exit 0\r")?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(status) = self.child.try_wait()? {
+                assert!(status.success(), "bosh exited with {status}");
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                return Err("timed out waiting for bosh to exit".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for PtySession {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[test]
+fn tab_fixes_mid_path_typo_in_live_bash_session() -> TestResult {
+    let mut s = PtySession::spawn("midpath")?;
+    fs::create_dir_all(s.ws.work().join("dspace9/repos"))?;
+    s.read_until("P2> ", Duration::from_secs(5))?;
+
+    s.send(b"cd dsoace9/reps\t\r")?;
+    s.read_until("P2> ", Duration::from_secs(5))?;
+
+    s.send(b"pwd\r")?;
+    let out = s.read_until("P2> ", Duration::from_secs(5))?;
+    assert!(
+        out.contains("dspace9/repos"),
+        "expected cd into corrected mid-path, got: {out:?}"
+    );
+
+    s.exit_cleanly()
+}
+
+#[test]
+fn enter_never_auto_applies_unaccepted_typo_fix() -> TestResult {
+    let mut s = PtySession::spawn("no_auto_enter")?;
+    fs::create_dir_all(s.ws.work().join("dspace9"))?;
+    s.read_until("P2> ", Duration::from_secs(5))?;
+
+    s.send(b"cd dsoace9\r")?;
+    let out = s.read_until("P2> ", Duration::from_secs(5))?;
+    assert!(
+        out.contains("No such file or directory"),
+        "expected bash error for unaccepted typo, got: {out:?}"
+    );
+
+    s.exit_cleanly()
+}
+
+#[test]
+fn right_arrow_accepts_history_and_respects_ignorespace() -> TestResult {
+    let mut s = PtySession::spawn("hist_ignorespace")?;
+    s.read_until("P2> ", Duration::from_secs(5))?;
+
+    s.send(b"printf 'TOK_%s\\n' magic99\r")?;
+    s.read_until("P2> ", Duration::from_secs(5))?;
+
+    // Accept full history line with Right arrow.
+    s.send(b"printf 'TOK_\x1b[C\r")?;
+    let out = s.read_until("P2> ", Duration::from_secs(5))?;
+    assert!(out.contains("TOK_magic99"), "got: {out:?}");
+
+    // Leading-space command must NOT be suggested from history.
+    s.send(b" echo secret_never_suggest\r")?;
+    s.read_until("P2> ", Duration::from_secs(5))?;
+
+    s.send(b" echo sec\x1b[C\r")?;
+    let secret_out = s.read_until("P2> ", Duration::from_secs(5))?;
+    assert!(
+        !secret_out.contains("secret_never_suggest"),
+        "leading-space command leaked into suggestion: {secret_out:?}"
+    );
+
+    s.exit_cleanly()
+}
+
+#[test]
+fn double_tab_cycles_multiple_directory_candidates() -> TestResult {
+    let mut s = PtySession::spawn("double_tab")?;
+    fs::create_dir_all(s.ws.work().join("alpha_one"))?;
+    fs::create_dir_all(s.ws.work().join("alpha_two"))?;
+    s.read_until("P2> ", Duration::from_secs(5))?;
+
+    // 1st Tab -> alpha_one/, 2nd Tab -> alpha_two/
+    s.send(b"cd alpha_\t\t\r")?;
+    s.read_until("P2> ", Duration::from_secs(5))?;
+
+    s.send(b"pwd\r")?;
+    let out = s.read_until("P2> ", Duration::from_secs(5))?;
+    assert!(
+        out.contains("alpha_two"),
+        "expected 2nd Tab to cycle to alpha_two, got: {out:?}"
+    );
+
+    s.exit_cleanly()
+}

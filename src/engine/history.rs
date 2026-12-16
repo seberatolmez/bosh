@@ -80,6 +80,12 @@ impl HistoryStore {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
+
+    /// Returns stored history entries from oldest to newest.
+    #[must_use]
+    pub fn entries(&self) -> &[String] {
+        &self.entries
+    }
 }
 
 fn is_history_timestamp(line: &str) -> bool {

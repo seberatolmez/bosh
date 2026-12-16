@@ -1,19 +1,30 @@
 //! Non-blocking directory snapshot cache with strict timeouts and truncation markers.
 //!
-//! Directory reads run on a dedicated background worker (Phase 2) so hung
-//! network mounts (such as NFS or sshfs) never freeze the interactive terminal.
-//! Phase 1 defines the [`DirReader`] abstraction and bounded [`SyncFsDirReader`].
+//! Directory reads run on a dedicated background worker so hung network mounts
+//! (such as NFS or sshfs) never freeze the interactive terminal.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Default maximum directory entries read per directory snapshot.
 pub const MAX_DIR_ENTRIES: usize = 5_000;
 
 /// Default time-to-live for cached directory snapshots.
 pub const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(2);
+
+/// Latency budget while typing live keystrokes.
+pub const LIVE_READ_TIMEOUT: Duration = Duration::from_millis(30);
+
+/// Latency budget on explicit `Tab` completion.
+pub const TAB_READ_TIMEOUT: Duration = Duration::from_millis(150);
+
+const MAX_STUCK_WORKERS: usize = 4;
 
 /// Status of a directory snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,5 +146,378 @@ pub fn read_dir_bounded(dir: &Path, max_entries: usize) -> DirSnapshot {
         path: dir.to_path_buf(),
         entries,
         completeness,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedSnapshot {
+    snapshot: DirSnapshot,
+    inserted_at: Instant,
+    generation: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CachedExists {
+    exists: bool,
+    inserted_at: Instant,
+    generation: u64,
+}
+
+enum WorkerMsg {
+    ReadDir {
+        dir: PathBuf,
+        generation: u64,
+        reply: mpsc::Sender<DirSnapshot>,
+    },
+    DirExists {
+        dir: PathBuf,
+        reply: mpsc::Sender<bool>,
+    },
+}
+
+type BackendReadFn = Arc<dyn Fn(&Path) -> DirSnapshot + Send + Sync>;
+type BackendExistsFn = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+/// Non-blocking TTL directory cache backed by a dedicated worker thread.
+pub struct AsyncDirCache {
+    ttl: Duration,
+    generation: Arc<AtomicU64>,
+    cache: Arc<Mutex<HashMap<PathBuf, CachedSnapshot>>>,
+    exists_cache: Arc<Mutex<HashMap<PathBuf, CachedExists>>>,
+    worker_tx: Mutex<Option<mpsc::Sender<WorkerMsg>>>,
+    worker_busy: Arc<AtomicU64>,
+    active_workers: Arc<AtomicU64>,
+    backend_read: BackendReadFn,
+    backend_exists: BackendExistsFn,
+}
+
+impl std::fmt::Debug for AsyncDirCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AsyncDirCache")
+            .field("ttl", &self.ttl)
+            .field("generation", &self.generation.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for AsyncDirCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AsyncDirCache {
+    /// Creates an async cache backed by the local filesystem with default TTL.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_backends(
+            DEFAULT_CACHE_TTL,
+            Arc::new(|dir| read_dir_bounded(dir, MAX_DIR_ENTRIES)),
+            Arc::new(Path::is_dir),
+        )
+    }
+
+    /// Creates an async cache with custom TTL and I/O backends (for testing).
+    #[must_use]
+    pub fn with_backends(
+        ttl: Duration,
+        backend_read: BackendReadFn,
+        backend_exists: BackendExistsFn,
+    ) -> Self {
+        let generation = Arc::new(AtomicU64::new(1));
+        let worker_busy = Arc::new(AtomicU64::new(0));
+        let active_workers = Arc::new(AtomicU64::new(0));
+        let tx = spawn_worker(
+            Arc::clone(&generation),
+            Arc::clone(&worker_busy),
+            Arc::clone(&active_workers),
+            Arc::clone(&backend_read),
+            Arc::clone(&backend_exists),
+        );
+
+        Self {
+            ttl,
+            generation,
+            cache: Arc::new(Mutex::new(HashMap::new())),
+            exists_cache: Arc::new(Mutex::new(HashMap::new())),
+            worker_tx: Mutex::new(Some(tx)),
+            worker_busy,
+            active_workers,
+            backend_read,
+            backend_exists,
+        }
+    }
+
+    /// Invalidates all cached snapshots (e.g. after a command executes).
+    pub fn invalidate_all(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.cache.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.exists_cache.lock() {
+            guard.clear();
+        }
+    }
+
+    /// Returns a [`DirReader`] view bounded by `timeout`.
+    #[must_use]
+    pub const fn reader_with_timeout(&self, timeout: Duration) -> TimeoutDirReader<'_> {
+        TimeoutDirReader {
+            cache: self,
+            timeout,
+        }
+    }
+
+    /// Reads `dir` from cache or background worker within `timeout`.
+    ///
+    /// On timeout, caches and returns `Incomplete(Timeout)` so hung mounts
+    /// never block subsequent keystrokes.
+    #[must_use]
+    pub fn read_dir_with_timeout(&self, dir: &Path, timeout: Duration) -> DirSnapshot {
+        let gen = self.generation.load(Ordering::SeqCst);
+        let now = Instant::now();
+
+        if let Ok(guard) = self.cache.lock() {
+            if let Some(entry) = guard.get(dir) {
+                if entry.generation == gen && now.duration_since(entry.inserted_at) <= self.ttl {
+                    return entry.snapshot.clone();
+                }
+            }
+        }
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if !self.dispatch(WorkerMsg::ReadDir {
+            dir: dir.to_path_buf(),
+            generation: gen,
+            reply: reply_tx,
+        }) {
+            return DirSnapshot {
+                path: dir.to_path_buf(),
+                entries: Vec::new(),
+                completeness: SnapshotCompleteness::Incomplete(IncompleteReason::Timeout),
+            };
+        }
+
+        if let Ok(snapshot) = reply_rx.recv_timeout(timeout) {
+            if self.generation.load(Ordering::SeqCst) == gen {
+                if let Ok(mut guard) = self.cache.lock() {
+                    guard.insert(
+                        dir.to_path_buf(),
+                        CachedSnapshot {
+                            snapshot: snapshot.clone(),
+                            inserted_at: Instant::now(),
+                            generation: gen,
+                        },
+                    );
+                }
+            }
+            snapshot
+        } else {
+            let timeout_snapshot = DirSnapshot {
+                path: dir.to_path_buf(),
+                entries: Vec::new(),
+                completeness: SnapshotCompleteness::Incomplete(IncompleteReason::Timeout),
+            };
+            if self.generation.load(Ordering::SeqCst) == gen {
+                if let Ok(mut guard) = self.cache.lock() {
+                    guard.insert(
+                        dir.to_path_buf(),
+                        CachedSnapshot {
+                            snapshot: timeout_snapshot.clone(),
+                            inserted_at: Instant::now(),
+                            generation: gen,
+                        },
+                    );
+                }
+            }
+            timeout_snapshot
+        }
+    }
+
+    /// Checks whether `dir` exists within `timeout`, returning `false` on timeout.
+    #[must_use]
+    pub fn dir_exists_with_timeout(&self, dir: &Path, timeout: Duration) -> bool {
+        let gen = self.generation.load(Ordering::SeqCst);
+        let now = Instant::now();
+
+        if let Ok(guard) = self.cache.lock() {
+            if let Some(entry) = guard.get(dir) {
+                if entry.generation == gen && now.duration_since(entry.inserted_at) <= self.ttl {
+                    return !matches!(
+                        entry.snapshot.completeness,
+                        SnapshotCompleteness::Incomplete(
+                            IncompleteReason::IoError | IncompleteReason::Timeout
+                        )
+                    );
+                }
+            }
+        }
+
+        if let Ok(guard) = self.exists_cache.lock() {
+            if let Some(entry) = guard.get(dir) {
+                if entry.generation == gen && now.duration_since(entry.inserted_at) <= self.ttl {
+                    return entry.exists;
+                }
+            }
+        }
+
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if !self.dispatch(WorkerMsg::DirExists {
+            dir: dir.to_path_buf(),
+            reply: reply_tx,
+        }) {
+            return false;
+        }
+
+        let exists = reply_rx.recv_timeout(timeout).unwrap_or(false);
+        if self.generation.load(Ordering::SeqCst) == gen {
+            if let Ok(mut guard) = self.exists_cache.lock() {
+                guard.insert(
+                    dir.to_path_buf(),
+                    CachedExists {
+                        exists,
+                        inserted_at: Instant::now(),
+                        generation: gen,
+                    },
+                );
+            }
+        }
+        exists
+    }
+
+    fn dispatch(&self, msg: WorkerMsg) -> bool {
+        let Ok(mut tx_guard) = self.worker_tx.lock() else {
+            return false;
+        };
+
+        // If the current worker is blocked on a hung mount, rotate in a fresh worker
+        // (up to MAX_STUCK_WORKERS) so local paths never stall behind hung NFS mounts.
+        if self.worker_busy.load(Ordering::SeqCst) > 0
+            && self.active_workers.load(Ordering::SeqCst) < MAX_STUCK_WORKERS as u64
+        {
+            let new_tx = spawn_worker(
+                Arc::clone(&self.generation),
+                Arc::clone(&self.worker_busy),
+                Arc::clone(&self.active_workers),
+                Arc::clone(&self.backend_read),
+                Arc::clone(&self.backend_exists),
+            );
+            *tx_guard = Some(new_tx);
+        }
+
+        if let Some(tx) = tx_guard.as_ref() {
+            if tx.send(msg).is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn spawn_worker(
+    generation: Arc<AtomicU64>,
+    worker_busy: Arc<AtomicU64>,
+    active_workers: Arc<AtomicU64>,
+    backend_read: BackendReadFn,
+    backend_exists: BackendExistsFn,
+) -> mpsc::Sender<WorkerMsg> {
+    let (tx, rx) = mpsc::channel::<WorkerMsg>();
+    active_workers.fetch_add(1, Ordering::SeqCst);
+
+    thread::spawn(move || {
+        while let Ok(msg) = rx.recv() {
+            worker_busy.fetch_add(1, Ordering::SeqCst);
+            match msg {
+                WorkerMsg::ReadDir {
+                    dir,
+                    generation: req_gen,
+                    reply,
+                } => {
+                    if generation.load(Ordering::SeqCst) == req_gen {
+                        let snap = backend_read(&dir);
+                        let _ = reply.send(snap);
+                    }
+                }
+                WorkerMsg::DirExists { dir, reply } => {
+                    let exists = backend_exists(&dir);
+                    let _ = reply.send(exists);
+                }
+            }
+            worker_busy.fetch_sub(1, Ordering::SeqCst);
+        }
+        active_workers.fetch_sub(1, Ordering::SeqCst);
+    });
+
+    tx
+}
+
+/// Scoped [`DirReader`] adapter applying a fixed latency budget on [`AsyncDirCache`].
+#[derive(Debug, Clone, Copy)]
+pub struct TimeoutDirReader<'a> {
+    cache: &'a AsyncDirCache,
+    timeout: Duration,
+}
+
+impl DirReader for TimeoutDirReader<'_> {
+    fn read_dir(&self, dir: &Path) -> DirSnapshot {
+        self.cache.read_dir_with_timeout(dir, self.timeout)
+    }
+
+    fn dir_exists(&self, dir: &Path) -> bool {
+        self.cache.dir_exists_with_timeout(dir, self.timeout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn returns_timeout_without_blocking_and_respects_ttl_and_invalidation() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let calls_ref = Arc::clone(&calls);
+
+        let cache = AsyncDirCache::with_backends(
+            Duration::from_secs(2),
+            Arc::new(move |dir| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                if dir == Path::new("/mnt/hung") {
+                    thread::sleep(Duration::from_millis(120));
+                }
+                DirSnapshot {
+                    path: dir.to_path_buf(),
+                    entries: vec![DirEntryMeta {
+                        name: "repos".to_string(),
+                        is_dir: true,
+                    }],
+                    completeness: SnapshotCompleteness::Complete,
+                }
+            }),
+            Arc::new(|_| true),
+        );
+
+        let start = Instant::now();
+        let hung = cache.read_dir_with_timeout(Path::new("/mnt/hung"), Duration::from_millis(25));
+        assert!(start.elapsed() < Duration::from_millis(100));
+        assert_eq!(
+            hung.completeness,
+            SnapshotCompleteness::Incomplete(IncompleteReason::Timeout)
+        );
+
+        // Even while `/mnt/hung` worker is busy, `/opt/fast` completes immediately via rotated worker.
+        let fast = cache.read_dir_with_timeout(Path::new("/opt/fast"), Duration::from_millis(100));
+        assert_eq!(fast.completeness, SnapshotCompleteness::Complete);
+        let calls_before_cache_hit = calls.load(Ordering::SeqCst);
+
+        // Second read hits TTL cache without invoking backend.
+        let fast_cached =
+            cache.read_dir_with_timeout(Path::new("/opt/fast"), Duration::from_millis(20));
+        assert_eq!(fast_cached.completeness, SnapshotCompleteness::Complete);
+        assert_eq!(calls.load(Ordering::SeqCst), calls_before_cache_hit);
+
+        // Invalidation clears cache and triggers fresh read.
+        cache.invalidate_all();
+        let _ = cache.read_dir_with_timeout(Path::new("/opt/fast"), Duration::from_millis(100));
+        assert!(calls.load(Ordering::SeqCst) > calls_before_cache_hit);
     }
 }

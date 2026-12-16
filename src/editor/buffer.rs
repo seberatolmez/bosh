@@ -108,6 +108,29 @@ impl LineBuffer {
         self.cursor = 0;
     }
 
+    /// Replaces the whole line with `text` and places the cursor at the end.
+    pub fn set_text(&mut self, text: &str) {
+        self.chars = text.chars().collect();
+        self.cursor = self.chars.len();
+    }
+
+    /// Appends `text` at the end of the line and places the cursor at the end.
+    pub fn push_str_end(&mut self, text: &str) {
+        self.chars.extend(text.chars());
+        self.cursor = self.chars.len();
+    }
+
+    /// Replaces Unicode scalar range `[start_char..end_char)` with `replacement`
+    /// and moves the cursor right after the inserted replacement.
+    pub fn replace_char_range(&mut self, start_char: usize, end_char: usize, replacement: &str) {
+        let start = start_char.min(self.chars.len());
+        let end = end_char.min(self.chars.len()).max(start);
+        let rep_chars: Vec<char> = replacement.chars().collect();
+        let rep_len = rep_chars.len();
+        self.chars.splice(start..end, rep_chars);
+        self.cursor = start + rep_len;
+    }
+
     /// Returns the display column width of the whole line.
     #[must_use]
     pub fn display_width(&self) -> usize {
@@ -165,5 +188,10 @@ mod tests {
         buf.clear();
         assert!(buf.is_empty());
         assert_eq!(buf.cursor(), 0);
+
+        buf.set_text("cat dsoace9/reps");
+        buf.replace_char_range(4, 16, "dspace9/repos/");
+        assert_eq!(buf.as_string(), "cat dspace9/repos/");
+        assert_eq!(buf.cursor(), buf.len_chars());
     }
 }

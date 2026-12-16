@@ -4,13 +4,12 @@
 pub mod bash_hook;
 
 use std::ffi::{CStr, CString};
-use std::fmt::Write as _;
 use std::io::{self, IsTerminal as _, Read as _, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::panic::{self, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -24,13 +23,17 @@ use nix::sys::termios::{cfmakeraw, tcgetattr, tcsetattr, SetArg, Termios};
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{dup2, execve, fork, lseek, setsid, ttyname, write, ForkResult, Pid, Whence};
 
-use crate::editor::buffer::LineBuffer;
+use crate::editor::{EditorOutcome, EditorSession, KeyInput};
+use crate::engine::command::CommandIndex;
+use crate::engine::history::HistoryStore;
+use crate::fs_cache::{AsyncDirCache, LIVE_READ_TIMEOUT, TAB_READ_TIMEOUT};
 use crate::protocol::{ParsedChunk, ProtocolEvent, StreamParser};
 
 const BASH_BIN: &str = "/bin/bash";
 const SUBMIT_TIMEOUT: Duration = Duration::from_millis(150);
 const POLL_IDLE_MS: u16 = 100;
 const POLL_SUBMIT_MS: u16 = 25;
+const DEFAULT_TERM_COLS: usize = 80;
 
 static SAVED_TERMIOS: Mutex<Option<Termios>> = Mutex::new(None);
 static SIGWINCH_FLAG: AtomicBool = AtomicBool::new(false);
@@ -57,20 +60,10 @@ pub enum WrapperState {
     DegradedPassthrough,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum KeyEvent {
-    Char(char),
-    Enter,
-    Backspace,
-    Delete,
-    Left,
-    Right,
-    Home,
-    End,
-    CtrlC,
-    CtrlD,
-    Tab,
-    RawYield(Vec<u8>),
+#[derive(Debug, Clone)]
+struct DecodedKey {
+    input: KeyInput,
+    raw: Vec<u8>,
 }
 
 #[derive(Debug, Default)]
@@ -79,7 +72,7 @@ struct KeyDecoder {
 }
 
 impl KeyDecoder {
-    fn decode(&mut self, incoming: &[u8]) -> Vec<KeyEvent> {
+    fn decode(&mut self, incoming: &[u8]) -> Vec<DecodedKey> {
         self.pending.extend_from_slice(incoming);
         let mut out = Vec::new();
         let mut idx = 0;
@@ -89,13 +82,20 @@ impl KeyDecoder {
                 match self.try_decode_escape(idx) {
                     EscapeDecode::NeedMore => break,
                     EscapeDecode::Matched { event, consumed } => {
-                        out.push(event);
+                        let raw = self
+                            .pending
+                            .get(idx..idx + consumed)
+                            .unwrap_or(&[])
+                            .to_vec();
+                        out.push(DecodedKey { input: event, raw });
                         idx += consumed;
                     }
                     EscapeDecode::YieldAll => {
-                        if let Some(rest) = self.pending.get(idx..) {
-                            out.push(KeyEvent::RawYield(rest.to_vec()));
-                        }
+                        let rest = self.pending.get(idx..).unwrap_or(&[]).to_vec();
+                        out.push(DecodedKey {
+                            input: KeyInput::RawYield(rest.clone()),
+                            raw: rest,
+                        });
                         idx = self.pending.len();
                         break;
                     }
@@ -105,32 +105,37 @@ impl KeyDecoder {
 
             if b < 0x80 {
                 idx += 1;
-                out.push(match b {
-                    b'\r' | b'\n' => KeyEvent::Enter,
-                    0x7f | 0x08 => KeyEvent::Backspace,
-                    0x03 => KeyEvent::CtrlC,
-                    0x04 => KeyEvent::CtrlD,
-                    b'\t' => KeyEvent::Tab,
-                    0x20..=0x7e => KeyEvent::Char(char::from(b)),
-                    other => KeyEvent::RawYield(vec![other]),
-                });
+                let raw = vec![b];
+                let input = match b {
+                    b'\r' | b'\n' => KeyInput::Enter,
+                    0x7f | 0x08 => KeyInput::Backspace,
+                    0x03 => KeyInput::CtrlC,
+                    0x04 => KeyInput::CtrlD,
+                    b'\t' => KeyInput::Tab,
+                    0x20..=0x7e => KeyInput::Char(char::from(b)),
+                    _ => KeyInput::RawYield(raw.clone()),
+                };
+                out.push(DecodedKey { input, raw });
                 continue;
             }
 
             let utf8_len = utf8_char_len(b);
             if let Some(slice) = self.pending.get(idx..idx + utf8_len) {
-                match std::str::from_utf8(slice) {
-                    Ok(s) => {
-                        if let Some(ch) = s.chars().next() {
-                            out.push(if ch.is_control() {
-                                KeyEvent::RawYield(slice.to_vec())
+                let raw = slice.to_vec();
+                let input = match std::str::from_utf8(slice) {
+                    Ok(s) => s.chars().next().map_or_else(
+                        || KeyInput::RawYield(raw.clone()),
+                        |ch| {
+                            if ch.is_control() {
+                                KeyInput::RawYield(raw.clone())
                             } else {
-                                KeyEvent::Char(ch)
-                            });
-                        }
-                    }
-                    Err(_) => out.push(KeyEvent::RawYield(slice.to_vec())),
-                }
+                                KeyInput::Char(ch)
+                            }
+                        },
+                    ),
+                    Err(_) => KeyInput::RawYield(raw.clone()),
+                };
+                out.push(DecodedKey { input, raw });
                 idx += utf8_len;
             } else {
                 // Incomplete multi-byte UTF-8 sequence; wait for remaining bytes.
@@ -154,30 +159,38 @@ impl KeyDecoder {
         match slice.get(1) {
             Some(b'[') => match slice.get(2) {
                 None => EscapeDecode::NeedMore,
-                Some(b'D') => EscapeDecode::Matched {
-                    event: KeyEvent::Left,
+                Some(b'A') => EscapeDecode::Matched {
+                    event: KeyInput::Up,
+                    consumed: 3,
+                },
+                Some(b'B') => EscapeDecode::Matched {
+                    event: KeyInput::Down,
                     consumed: 3,
                 },
                 Some(b'C') => EscapeDecode::Matched {
-                    event: KeyEvent::Right,
+                    event: KeyInput::Right,
+                    consumed: 3,
+                },
+                Some(b'D') => EscapeDecode::Matched {
+                    event: KeyInput::Left,
                     consumed: 3,
                 },
                 Some(b'H') => EscapeDecode::Matched {
-                    event: KeyEvent::Home,
+                    event: KeyInput::Home,
                     consumed: 3,
                 },
                 Some(b'F') => EscapeDecode::Matched {
-                    event: KeyEvent::End,
+                    event: KeyInput::End,
                     consumed: 3,
                 },
                 Some(b'1' | b'3' | b'4') => match slice.get(3) {
                     None => EscapeDecode::NeedMore,
                     Some(b'~') => {
                         let event = match slice.get(2) {
-                            Some(b'3') => KeyEvent::Delete,
-                            Some(b'1') => KeyEvent::Home,
-                            Some(b'4') => KeyEvent::End,
-                            _ => KeyEvent::RawYield(slice.to_vec()),
+                            Some(b'3') => KeyInput::Delete,
+                            Some(b'1') => KeyInput::Home,
+                            Some(b'4') => KeyInput::End,
+                            _ => KeyInput::RawYield(slice.to_vec()),
                         };
                         EscapeDecode::Matched { event, consumed: 4 }
                     }
@@ -188,11 +201,11 @@ impl KeyDecoder {
             Some(b'O') => match slice.get(2) {
                 None => EscapeDecode::NeedMore,
                 Some(b'H') => EscapeDecode::Matched {
-                    event: KeyEvent::Home,
+                    event: KeyInput::Home,
                     consumed: 3,
                 },
                 Some(b'F') => EscapeDecode::Matched {
-                    event: KeyEvent::End,
+                    event: KeyInput::End,
                     consumed: 3,
                 },
                 _ => EscapeDecode::YieldAll,
@@ -204,7 +217,7 @@ impl KeyDecoder {
 
 enum EscapeDecode {
     NeedMore,
-    Matched { event: KeyEvent, consumed: usize },
+    Matched { event: KeyInput, consumed: usize },
     YieldAll,
 }
 
@@ -350,7 +363,7 @@ fn run_pty_session(_args: &[String], is_login: bool) -> io::Result<u8> {
     let rc_path = format!("/proc/self/fd/{}", rc_memfd.as_raw_fd());
 
     let pty = openpty(None, None).map_err(io::Error::from)?;
-    sync_winsize(io::stdin().as_fd(), pty.master.as_fd());
+    let initial_cols = sync_winsize(io::stdin().as_fd(), pty.master.as_fd());
     let slave_tty_name = ttyname(pty.slave.as_fd()).map_err(io::Error::from)?;
 
     let bash_cstr = CString::new(BASH_BIN).map_err(invalid_nul)?;
@@ -376,7 +389,7 @@ fn run_pty_session(_args: &[String], is_login: bool) -> io::Result<u8> {
     drop(rc_memfd);
 
     let _raw_guard = RawModeGuard::enter()?;
-    let exit_code = event_loop(pty.master.as_fd(), child_pid, nonce)?;
+    let exit_code = event_loop(pty.master.as_fd(), child_pid, nonce, initial_cols)?;
     Ok(exit_code)
 }
 
@@ -447,34 +460,87 @@ struct SessionCtx {
     state: WrapperState,
     alt_screen: bool,
     type_ahead_pending: bool,
-    buffer: LineBuffer,
-    rendered_cursor_col: usize,
+    child_pid: Pid,
+    cwd: PathBuf,
+    home_dir: Option<PathBuf>,
+    term_cols: usize,
+    editor: EditorSession,
+    history: HistoryStore,
+    commands: CommandIndex,
+    fs_cache: AsyncDirCache,
     decoder: KeyDecoder,
     parser: StreamParser,
 }
 
 impl SessionCtx {
-    fn new(nonce: String) -> Self {
+    fn new(child_pid: Pid, nonce: String, term_cols: usize) -> Self {
+        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+        let history = load_initial_history(home_dir.as_deref());
+        let commands = CommandIndex::from_env_path(
+            std::env::var_os("PATH").as_deref(),
+            &[],
+            history.command_frequencies(),
+        );
+        let cwd = read_child_cwd(child_pid);
+
         Self {
             state: WrapperState::Passthrough,
             alt_screen: false,
             type_ahead_pending: false,
-            buffer: LineBuffer::new(),
-            rendered_cursor_col: 0,
+            child_pid,
+            cwd,
+            home_dir,
+            term_cols,
+            editor: EditorSession::new(),
+            history,
+            commands,
+            fs_cache: AsyncDirCache::new(),
             decoder: KeyDecoder::default(),
             parser: StreamParser::new(nonce),
         }
     }
+
+    fn refresh_cwd(&mut self) {
+        self.cwd = read_child_cwd(self.child_pid);
+    }
 }
 
-fn event_loop(master: BorrowedFd<'_>, child_pid: Pid, nonce: String) -> io::Result<u8> {
-    let mut ctx = SessionCtx::new(nonce);
+fn load_initial_history(home_dir: Option<&Path>) -> HistoryStore {
+    let hist_path = std::env::var_os("HISTFILE")
+        .map(PathBuf::from)
+        .or_else(|| home_dir.map(|h| h.join(".bash_history")));
+    let Some(path) = hist_path else {
+        return HistoryStore::new();
+    };
+    match std::fs::read(&path) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            HistoryStore::from_bash_history_str(&text)
+        }
+        Err(_) => HistoryStore::new(),
+    }
+}
+
+fn read_child_cwd(child_pid: Pid) -> PathBuf {
+    let proc_cwd = PathBuf::from(format!("/proc/{}/cwd", child_pid.as_raw()));
+    std::fs::read_link(proc_cwd)
+        .or_else(|_| std::env::current_dir())
+        .unwrap_or_else(|_| PathBuf::from("/"))
+}
+
+fn event_loop(
+    master: BorrowedFd<'_>,
+    child_pid: Pid,
+    nonce: String,
+    initial_cols: usize,
+) -> io::Result<u8> {
+    let mut ctx = SessionCtx::new(child_pid, nonce, initial_cols);
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut buf = [0_u8; 4096];
 
     loop {
-        handle_pending_signals(stdin.as_fd(), master, child_pid);
+        handle_pending_signals(&mut ctx, stdin.as_fd(), master, child_pid);
 
         if let WrapperState::Submitting { deadline } = ctx.state {
             if Instant::now() >= deadline {
@@ -542,9 +608,14 @@ fn event_loop(master: BorrowedFd<'_>, child_pid: Pid, nonce: String) -> io::Resu
     wait_child_exit(child_pid)
 }
 
-fn handle_pending_signals(stdin: BorrowedFd<'_>, master: BorrowedFd<'_>, child_pid: Pid) {
+fn handle_pending_signals(
+    ctx: &mut SessionCtx,
+    stdin: BorrowedFd<'_>,
+    master: BorrowedFd<'_>,
+    child_pid: Pid,
+) {
     if SIGWINCH_FLAG.swap(false, Ordering::SeqCst) {
-        sync_winsize(stdin, master);
+        ctx.term_cols = sync_winsize(stdin, master);
     }
     if SIGHUP_FLAG.swap(false, Ordering::SeqCst) {
         let _ = killpg(child_pid, Signal::SIGHUP);
@@ -574,8 +645,7 @@ fn process_stdin_bytes(
     if let Ok(res) = result {
         res
     } else {
-        ctx.buffer.clear();
-        ctx.rendered_cursor_col = 0;
+        ctx.editor.reset();
         ctx.state = WrapperState::DegradedPassthrough;
         write_all_fd(master, bytes)
     }
@@ -587,129 +657,100 @@ fn handle_prompt_stdin(
     master: BorrowedFd<'_>,
     stdout: &mut io::Stdout,
 ) -> io::Result<()> {
-    let events = ctx.decoder.decode(bytes);
-    for event in events {
+    let keys = ctx.decoder.decode(bytes);
+
+    for key in keys {
         if ctx.state != WrapperState::Prompt {
-            // Remaining bytes after yielding or submitting go straight to Bash.
-            if let KeyEvent::Char(ch) = event {
-                let mut enc = [0_u8; 4];
-                let s = ch.encode_utf8(&mut enc);
-                write_all_fd(master, s.as_bytes())?;
-            } else if let KeyEvent::RawYield(raw) = event {
-                write_all_fd(master, &raw)?;
-            }
+            write_all_fd(master, &key.raw)?;
             continue;
         }
 
-        match event {
-            KeyEvent::Char(ch) => {
-                ctx.buffer.insert_char(ch);
-                redraw_local_line(ctx, stdout)?;
-            }
-            KeyEvent::Backspace => {
-                if ctx.buffer.backspace() {
-                    redraw_local_line(ctx, stdout)?;
+        let outcome = {
+            let live_reader = ctx.fs_cache.reader_with_timeout(LIVE_READ_TIMEOUT);
+            let tab_reader = ctx.fs_cache.reader_with_timeout(TAB_READ_TIMEOUT);
+            ctx.editor.handle_key(
+                &key.input,
+                &key.raw,
+                &ctx.cwd,
+                ctx.home_dir.as_deref(),
+                &ctx.history,
+                &ctx.commands,
+                &live_reader,
+                &tab_reader,
+                ctx.term_cols,
+            )
+        };
+
+        match outcome {
+            EditorOutcome::Redraw(render) => {
+                if !render.ansi.is_empty() {
+                    stdout.write_all(render.ansi.as_bytes())?;
+                    stdout.flush()?;
                 }
             }
-            KeyEvent::Delete => {
-                if ctx.buffer.delete_char() {
-                    redraw_local_line(ctx, stdout)?;
-                }
+            EditorOutcome::Submit {
+                line,
+                clear_ghost_ansi,
+            } => {
+                submit_line_to_bash(ctx, &line, &clear_ghost_ansi, master, stdout)?;
             }
-            KeyEvent::Left => {
-                if ctx.buffer.move_left() {
-                    redraw_local_line(ctx, stdout)?;
-                }
+            EditorOutcome::YieldToBash {
+                clear_all_ansi,
+                line,
+                chars_after_cursor,
+                trigger,
+            } => {
+                yield_to_bash(
+                    ctx,
+                    &clear_all_ansi,
+                    &line,
+                    chars_after_cursor,
+                    &trigger,
+                    master,
+                    stdout,
+                )?;
             }
-            KeyEvent::Right => {
-                if ctx.buffer.move_right() {
-                    redraw_local_line(ctx, stdout)?;
-                }
-            }
-            KeyEvent::Home => {
-                ctx.buffer.move_home();
-                redraw_local_line(ctx, stdout)?;
-            }
-            KeyEvent::End => {
-                ctx.buffer.move_end();
-                redraw_local_line(ctx, stdout)?;
-            }
-            KeyEvent::Enter => {
-                submit_line_to_bash(ctx, master, stdout)?;
-            }
-            KeyEvent::CtrlC => {
-                stdout.write_all(b"^C\r\n")?;
+            EditorOutcome::CtrlC => {
+                stdout.write_all(b"\x1b[J^C\r\n")?;
                 stdout.flush()?;
-                ctx.buffer.clear();
-                ctx.rendered_cursor_col = 0;
                 ctx.state = WrapperState::Passthrough;
                 write_all_fd(master, b"\x03")?;
             }
-            KeyEvent::CtrlD => {
-                if ctx.buffer.is_empty() {
-                    ctx.state = WrapperState::Passthrough;
-                    write_all_fd(master, b"\x04")?;
-                } else if ctx.buffer.delete_char() {
-                    redraw_local_line(ctx, stdout)?;
-                }
-            }
-            KeyEvent::Tab => {
-                // In Phase 0 Spike #0 there are no suggestions yet, so Tab yields cleanly to Bash.
-                yield_to_bash(ctx, b"\t", master, stdout)?;
-            }
-            KeyEvent::RawYield(raw) => {
-                yield_to_bash(ctx, &raw, master, stdout)?;
+            EditorOutcome::Eof => {
+                stdout.write_all(b"\x1b[J")?;
+                stdout.flush()?;
+                ctx.state = WrapperState::Passthrough;
+                write_all_fd(master, b"\x04")?;
             }
         }
     }
-    Ok(())
-}
-
-fn redraw_local_line(ctx: &mut SessionCtx, stdout: &mut io::Stdout) -> io::Result<()> {
-    let mut seq = String::new();
-    if ctx.rendered_cursor_col > 0 {
-        let _ = write!(seq, "\x1b[{}D", ctx.rendered_cursor_col);
-    }
-    seq.push_str("\x1b[K");
-    seq.push_str(&ctx.buffer.as_string());
-
-    let total_cols = ctx.buffer.display_width();
-    let cursor_cols = ctx.buffer.cursor_display_width();
-    let tail_cols = total_cols.saturating_sub(cursor_cols);
-    if tail_cols > 0 {
-        let _ = write!(seq, "\x1b[{tail_cols}D");
-    }
-
-    stdout.write_all(seq.as_bytes())?;
-    stdout.flush()?;
-    ctx.rendered_cursor_col = cursor_cols;
-    Ok(())
-}
-
-fn clear_local_line(ctx: &mut SessionCtx, stdout: &mut io::Stdout) -> io::Result<()> {
-    let mut seq = String::new();
-    if ctx.rendered_cursor_col > 0 {
-        let _ = write!(seq, "\x1b[{}D", ctx.rendered_cursor_col);
-    }
-    seq.push_str("\x1b[K");
-    stdout.write_all(seq.as_bytes())?;
-    stdout.flush()?;
-    ctx.rendered_cursor_col = 0;
     Ok(())
 }
 
 fn submit_line_to_bash(
     ctx: &mut SessionCtx,
+    line: &str,
+    clear_ghost_ansi: &str,
     master: BorrowedFd<'_>,
     stdout: &mut io::Stdout,
 ) -> io::Result<()> {
-    let line = ctx.buffer.as_string();
+    if !clear_ghost_ansi.is_empty() {
+        stdout.write_all(clear_ghost_ansi.as_bytes())?;
+    }
     stdout.write_all(b"\r\n")?;
     stdout.flush()?;
 
     if line.is_empty() {
         write_all_fd(master, b"\r")?;
     } else {
+        ctx.history.push(line);
+        if let Some(cmd) = line.split_whitespace().next() {
+            if !line.starts_with(char::is_whitespace) {
+                ctx.commands.record_usage(cmd);
+            }
+        }
+        ctx.fs_cache.invalidate_all();
+
         let mut payload = Vec::with_capacity(line.len() + 13);
         payload.extend_from_slice(b"\x1b[200~");
         payload.extend_from_slice(line.as_bytes());
@@ -717,8 +758,6 @@ fn submit_line_to_bash(
         write_all_fd(master, &payload)?;
     }
 
-    ctx.buffer.clear();
-    ctx.rendered_cursor_col = 0;
     ctx.type_ahead_pending = false;
     ctx.state = WrapperState::Submitting {
         deadline: Instant::now() + SUBMIT_TIMEOUT,
@@ -728,27 +767,31 @@ fn submit_line_to_bash(
 
 fn yield_to_bash(
     ctx: &mut SessionCtx,
+    clear_all_ansi: &str,
+    line: &str,
+    chars_after_cursor: usize,
     trigger_bytes: &[u8],
     master: BorrowedFd<'_>,
     stdout: &mut io::Stdout,
 ) -> io::Result<()> {
-    clear_local_line(ctx, stdout)?;
-    let line = ctx.buffer.as_string();
-    let after_cursor = ctx.buffer.chars_after_cursor();
+    if !clear_all_ansi.is_empty() {
+        stdout.write_all(clear_all_ansi.as_bytes())?;
+        stdout.flush()?;
+    }
 
-    let mut payload = Vec::with_capacity(line.len() + after_cursor * 3 + trigger_bytes.len() + 12);
+    let mut payload =
+        Vec::with_capacity(line.len() + chars_after_cursor * 3 + trigger_bytes.len() + 12);
     if !line.is_empty() {
         payload.extend_from_slice(b"\x1b[200~");
         payload.extend_from_slice(line.as_bytes());
         payload.extend_from_slice(b"\x1b[201~");
-        for _ in 0..after_cursor {
+        for _ in 0..chars_after_cursor {
             payload.extend_from_slice(b"\x1b[D");
         }
     }
     payload.extend_from_slice(trigger_bytes);
     write_all_fd(master, &payload)?;
 
-    ctx.buffer.clear();
     ctx.state = WrapperState::Passthrough;
     Ok(())
 }
@@ -811,8 +854,7 @@ fn apply_parsed_chunk(
 
     if ctx.state == WrapperState::Prompt && !parsed.visible.is_empty() {
         // Unexpected child output while idle at prompt (e.g. background job or delayed type-ahead).
-        ctx.buffer.clear();
-        ctx.rendered_cursor_col = 0;
+        ctx.editor.reset();
         ctx.state = WrapperState::Passthrough;
     }
 
@@ -826,8 +868,8 @@ fn apply_parsed_chunk(
                 ctx.type_ahead_pending = false;
                 ctx.state = WrapperState::Passthrough;
             } else {
-                ctx.buffer.clear();
-                ctx.rendered_cursor_col = 0;
+                ctx.refresh_cwd();
+                ctx.editor.reset();
                 ctx.state = WrapperState::Prompt;
             }
         }
@@ -851,7 +893,7 @@ fn flush_range(
 }
 
 #[allow(unsafe_code)]
-fn sync_winsize(from: BorrowedFd<'_>, to: BorrowedFd<'_>) {
+fn sync_winsize(from: BorrowedFd<'_>, to: BorrowedFd<'_>) -> usize {
     let mut ws = nix::libc::winsize {
         ws_row: 0,
         ws_col: 0,
@@ -861,7 +903,11 @@ fn sync_winsize(from: BorrowedFd<'_>, to: BorrowedFd<'_>) {
     // SAFETY: `tiocgwinsz` and `tiocswinsz` operate on valid `winsize` struct pointers.
     if unsafe { tiocgwinsz(from.as_raw_fd(), &mut ws) }.is_ok() {
         let _ = unsafe { tiocswinsz(to.as_raw_fd(), &ws) };
+        if ws.ws_col >= 20 {
+            return usize::from(ws.ws_col);
+        }
     }
+    DEFAULT_TERM_COLS
 }
 
 fn write_all_fd(fd: BorrowedFd<'_>, mut data: &[u8]) -> io::Result<()> {
