@@ -177,7 +177,12 @@ class PtyRunner:
 
 
 def run_suite(bin_path: str, cols: int, rows: int) -> int:
-    runner = PtyRunner(bin_path, cols, rows)
+    resolved_bin = (
+        os.path.abspath(bin_path)
+        if os.sep in bin_path or "/" in bin_path
+        else (shutil.which(bin_path) or os.path.abspath(bin_path))
+    )
+    runner = PtyRunner(resolved_bin, cols, rows)
     results: list[tuple[str, bool, str]] = []
 
     def record(name: str, ok: bool, detail: str) -> None:
