@@ -383,10 +383,10 @@ mod tests {
 
     #[test]
     fn measures_ps1_tail_width_and_truncates_ghost_with_prompt_offset() {
-        let ps1 = "\x1b]0;gcris@vm: ~\x07\x1b[01;32mgcris@vm\x1b[00m:\x1b[01;34m~/şişli\x1b[00m$ ";
+        let ps1 = "\x1b]0;ops@vm: ~\x07\x1b[01;32mops@vm\x1b[00m:\x1b[01;34m~/şişli\x1b[00m$ ";
         assert_eq!(
             measure_prompt_tail_width(ps1),
-            "gcris@vm:~/şişli$ ".chars().count()
+            "ops@vm:~/şişli$ ".chars().count()
         );
 
         let multiline_ps1 = "\x1b[36m/opt/dspace9\x1b[0m\r\n\x1b[32muser@host\x1b[0m> ";
