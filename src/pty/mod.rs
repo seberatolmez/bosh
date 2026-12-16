@@ -1,0 +1,905 @@
+//! Linux PTY lifecycle, `termios` management, signal forwarding, and
+//! `PROMPT` / `SUBMITTING` / `PASSTHROUGH` / `DEGRADED_PASSTHROUGH` state machine.
+
+pub mod bash_hook;
+
+use std::ffi::{CStr, CString};
+use std::fmt::Write as _;
+use std::io::{self, IsTerminal as _, Read as _, Write as _};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::process::CommandExt as _;
+use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
+use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+use nix::pty::openpty;
+use nix::sys::memfd::{memfd_create, MemFdCreateFlag};
+use nix::sys::signal::{killpg, sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
+use nix::sys::termios::{cfmakeraw, tcgetattr, tcsetattr, SetArg, Termios};
+use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+use nix::unistd::{dup2, execve, fork, lseek, setsid, ttyname, write, ForkResult, Pid, Whence};
+
+use crate::editor::buffer::LineBuffer;
+use crate::protocol::{ParsedChunk, ProtocolEvent, StreamParser};
+
+const BASH_BIN: &str = "/bin/bash";
+const SUBMIT_TIMEOUT: Duration = Duration::from_millis(150);
+const POLL_IDLE_MS: u16 = 100;
+const POLL_SUBMIT_MS: u16 = 25;
+
+static SAVED_TERMIOS: Mutex<Option<Termios>> = Mutex::new(None);
+static SIGWINCH_FLAG: AtomicBool = AtomicBool::new(false);
+static SIGHUP_FLAG: AtomicBool = AtomicBool::new(false);
+static SIGTERM_FLAG: AtomicBool = AtomicBool::new(false);
+
+nix::ioctl_read_bad!(tiocgwinsz, nix::libc::TIOCGWINSZ, nix::libc::winsize);
+nix::ioctl_write_ptr_bad!(tiocswinsz, nix::libc::TIOCSWINSZ, nix::libc::winsize);
+nix::ioctl_write_int_bad!(tiocsctty, nix::libc::TIOCSCTTY);
+
+/// Wrapper operational state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WrapperState {
+    /// Local line editor is active at a verified primary prompt.
+    Prompt,
+    /// Line was submitted to Bash; swallowing re-echo until `PS0`/`PS2`/prompt/timeout.
+    Submitting {
+        /// Safety deadline to avoid hanging if an expected marker never arrives.
+        deadline: Instant,
+    },
+    /// Transparent byte passthrough (command running, alt-screen, `PS2`, type-ahead, or yielded).
+    Passthrough,
+    /// Permanent fallback after internal error, panic recovery, or Bash `< 4.4`.
+    DegradedPassthrough,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeyEvent {
+    Char(char),
+    Enter,
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Home,
+    End,
+    CtrlC,
+    CtrlD,
+    Tab,
+    RawYield(Vec<u8>),
+}
+
+#[derive(Debug, Default)]
+struct KeyDecoder {
+    pending: Vec<u8>,
+}
+
+impl KeyDecoder {
+    fn decode(&mut self, incoming: &[u8]) -> Vec<KeyEvent> {
+        self.pending.extend_from_slice(incoming);
+        let mut out = Vec::new();
+        let mut idx = 0;
+
+        while let Some(&b) = self.pending.get(idx) {
+            if b == 0x1b {
+                match self.try_decode_escape(idx) {
+                    EscapeDecode::NeedMore => break,
+                    EscapeDecode::Matched { event, consumed } => {
+                        out.push(event);
+                        idx += consumed;
+                    }
+                    EscapeDecode::YieldAll => {
+                        if let Some(rest) = self.pending.get(idx..) {
+                            out.push(KeyEvent::RawYield(rest.to_vec()));
+                        }
+                        idx = self.pending.len();
+                        break;
+                    }
+                }
+                continue;
+            }
+
+            if b < 0x80 {
+                idx += 1;
+                out.push(match b {
+                    b'\r' | b'\n' => KeyEvent::Enter,
+                    0x7f | 0x08 => KeyEvent::Backspace,
+                    0x03 => KeyEvent::CtrlC,
+                    0x04 => KeyEvent::CtrlD,
+                    b'\t' => KeyEvent::Tab,
+                    0x20..=0x7e => KeyEvent::Char(char::from(b)),
+                    other => KeyEvent::RawYield(vec![other]),
+                });
+                continue;
+            }
+
+            let utf8_len = utf8_char_len(b);
+            if let Some(slice) = self.pending.get(idx..idx + utf8_len) {
+                match std::str::from_utf8(slice) {
+                    Ok(s) => {
+                        if let Some(ch) = s.chars().next() {
+                            out.push(if ch.is_control() {
+                                KeyEvent::RawYield(slice.to_vec())
+                            } else {
+                                KeyEvent::Char(ch)
+                            });
+                        }
+                    }
+                    Err(_) => out.push(KeyEvent::RawYield(slice.to_vec())),
+                }
+                idx += utf8_len;
+            } else {
+                // Incomplete multi-byte UTF-8 sequence; wait for remaining bytes.
+                break;
+            }
+        }
+
+        if idx > 0 {
+            self.pending.drain(0..idx);
+        }
+        out
+    }
+
+    fn try_decode_escape(&self, start: usize) -> EscapeDecode {
+        let Some(slice) = self.pending.get(start..) else {
+            return EscapeDecode::NeedMore;
+        };
+        if slice.len() == 1 {
+            return EscapeDecode::YieldAll;
+        }
+        match slice.get(1) {
+            Some(b'[') => match slice.get(2) {
+                None => EscapeDecode::NeedMore,
+                Some(b'D') => EscapeDecode::Matched {
+                    event: KeyEvent::Left,
+                    consumed: 3,
+                },
+                Some(b'C') => EscapeDecode::Matched {
+                    event: KeyEvent::Right,
+                    consumed: 3,
+                },
+                Some(b'H') => EscapeDecode::Matched {
+                    event: KeyEvent::Home,
+                    consumed: 3,
+                },
+                Some(b'F') => EscapeDecode::Matched {
+                    event: KeyEvent::End,
+                    consumed: 3,
+                },
+                Some(b'1' | b'3' | b'4') => match slice.get(3) {
+                    None => EscapeDecode::NeedMore,
+                    Some(b'~') => {
+                        let event = match slice.get(2) {
+                            Some(b'3') => KeyEvent::Delete,
+                            Some(b'1') => KeyEvent::Home,
+                            Some(b'4') => KeyEvent::End,
+                            _ => KeyEvent::RawYield(slice.to_vec()),
+                        };
+                        EscapeDecode::Matched { event, consumed: 4 }
+                    }
+                    _ => EscapeDecode::YieldAll,
+                },
+                _ => EscapeDecode::YieldAll,
+            },
+            Some(b'O') => match slice.get(2) {
+                None => EscapeDecode::NeedMore,
+                Some(b'H') => EscapeDecode::Matched {
+                    event: KeyEvent::Home,
+                    consumed: 3,
+                },
+                Some(b'F') => EscapeDecode::Matched {
+                    event: KeyEvent::End,
+                    consumed: 3,
+                },
+                _ => EscapeDecode::YieldAll,
+            },
+            _ => EscapeDecode::YieldAll,
+        }
+    }
+}
+
+enum EscapeDecode {
+    NeedMore,
+    Matched { event: KeyEvent, consumed: usize },
+    YieldAll,
+}
+
+const fn utf8_char_len(first_byte: u8) -> usize {
+    if first_byte & 0b1110_0000 == 0b1100_0000 {
+        2
+    } else if first_byte & 0b1111_0000 == 0b1110_0000 {
+        3
+    } else if first_byte & 0b1111_1000 == 0b1111_0000 {
+        4
+    } else {
+        1
+    }
+}
+
+struct RawModeGuard;
+
+impl RawModeGuard {
+    fn enter() -> io::Result<Self> {
+        let stdin = io::stdin();
+        let orig = tcgetattr(stdin.as_fd()).map_err(io::Error::from)?;
+        if let Ok(mut guard) = SAVED_TERMIOS.lock() {
+            *guard = Some(orig.clone());
+        }
+        let mut raw = orig;
+        cfmakeraw(&mut raw);
+        tcsetattr(stdin.as_fd(), SetArg::TCSANOW, &raw).map_err(io::Error::from)?;
+        Ok(Self)
+    }
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        restore_saved_termios();
+    }
+}
+
+fn restore_saved_termios() {
+    if let Ok(guard) = SAVED_TERMIOS.lock() {
+        if let Some(orig) = guard.as_ref() {
+            let _ = tcsetattr(io::stdin().as_fd(), SetArg::TCSANOW, orig);
+        }
+    }
+}
+
+extern "C" fn handle_sigwinch(_: nix::libc::c_int) {
+    SIGWINCH_FLAG.store(true, Ordering::SeqCst);
+}
+
+extern "C" fn handle_sighup(_: nix::libc::c_int) {
+    SIGHUP_FLAG.store(true, Ordering::SeqCst);
+}
+
+extern "C" fn handle_sigterm(_: nix::libc::c_int) {
+    SIGTERM_FLAG.store(true, Ordering::SeqCst);
+}
+
+#[allow(unsafe_code)]
+fn install_signal_handlers() -> io::Result<()> {
+    let winch_action = SigAction::new(
+        SigHandler::Handler(handle_sigwinch),
+        SaFlags::SA_RESTART,
+        SigSet::empty(),
+    );
+    let hup_action = SigAction::new(
+        SigHandler::Handler(handle_sighup),
+        SaFlags::SA_RESTART,
+        SigSet::empty(),
+    );
+    let term_action = SigAction::new(
+        SigHandler::Handler(handle_sigterm),
+        SaFlags::SA_RESTART,
+        SigSet::empty(),
+    );
+
+    // SAFETY: Signal handlers only perform async-signal-safe atomic stores.
+    unsafe {
+        sigaction(Signal::SIGWINCH, &winch_action).map_err(io::Error::from)?;
+        sigaction(Signal::SIGHUP, &hup_action).map_err(io::Error::from)?;
+        sigaction(Signal::SIGTERM, &term_action).map_err(io::Error::from)?;
+    }
+    Ok(())
+}
+
+/// Launches the wrapped `/bin/bash` session on Linux.
+///
+/// Falls back directly to `exec /bin/bash` when stdin/stdout is not a TTY, when
+/// `-c` is passed, or when `BOSH_PTY` matches the current TTY (blocking
+/// same-PTY recursion while allowing nested `tmux` panes).
+pub fn launch_session(args: &[String], is_login: bool) -> ExitCode {
+    if should_exec_raw_bash(args) {
+        return exec_raw_bash(args);
+    }
+
+    install_panic_hook();
+
+    match run_pty_session(args, is_login) {
+        Ok(code) => ExitCode::from(code),
+        Err(err) => {
+            eprintln!("bosh: falling back to {BASH_BIN} ({err})");
+            exec_raw_bash(args)
+        }
+    }
+}
+
+fn should_exec_raw_bash(args: &[String]) -> bool {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return true;
+    }
+    if args.iter().any(|arg| arg == "-c") {
+        return true;
+    }
+    if let Ok(active_pty) = std::env::var("BOSH_PTY") {
+        if let Ok(current_tty) = ttyname(io::stdin().as_fd()) {
+            if current_tty.as_os_str().as_bytes() == active_pty.as_bytes() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn exec_raw_bash(args: &[String]) -> ExitCode {
+    let mut cmd = Command::new(BASH_BIN);
+    cmd.args(args);
+    let err = cmd.exec();
+    eprintln!("bosh: failed to exec {BASH_BIN}: {err}");
+    ExitCode::FAILURE
+}
+
+fn install_panic_hook() {
+    let prev = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        restore_saved_termios();
+        prev(info);
+    }));
+}
+
+fn run_pty_session(_args: &[String], is_login: bool) -> io::Result<u8> {
+    let nonce = bash_hook::generate_nonce()?;
+    let rcfile_content = bash_hook::generate_rcfile(&nonce, is_login);
+    let rc_memfd = create_rcfile_memfd(&rcfile_content)?;
+    let rc_path = format!("/proc/self/fd/{}", rc_memfd.as_raw_fd());
+
+    let pty = openpty(None, None).map_err(io::Error::from)?;
+    sync_winsize(io::stdin().as_fd(), pty.master.as_fd());
+    let slave_tty_name = ttyname(pty.slave.as_fd()).map_err(io::Error::from)?;
+
+    let bash_cstr = CString::new(BASH_BIN).map_err(invalid_nul)?;
+    let argv_cstrs = vec![
+        CString::new(if is_login { "-bash" } else { "bash" }).map_err(invalid_nul)?,
+        CString::new("--rcfile").map_err(invalid_nul)?,
+        CString::new(rc_path).map_err(invalid_nul)?,
+        CString::new("-i").map_err(invalid_nul)?,
+    ];
+    let env_cstrs = build_child_env(&slave_tty_name)?;
+
+    install_signal_handlers()?;
+
+    let child_pid = spawn_child_bash(
+        pty.master.as_raw_fd(),
+        pty.slave.as_raw_fd(),
+        &bash_cstr,
+        &argv_cstrs,
+        &env_cstrs,
+    )?;
+
+    drop(pty.slave);
+    drop(rc_memfd);
+
+    let _raw_guard = RawModeGuard::enter()?;
+    let exit_code = event_loop(pty.master.as_fd(), child_pid, nonce)?;
+    Ok(exit_code)
+}
+
+fn create_rcfile_memfd(content: &str) -> io::Result<OwnedFd> {
+    let name = CString::new("bosh_rcfile").map_err(invalid_nul)?;
+    // Omit MFD_CLOEXEC so the child bash process can open /proc/self/fd/<fd> after execve.
+    let fd = memfd_create(name.as_c_str(), MemFdCreateFlag::empty()).map_err(io::Error::from)?;
+    write_all_fd(fd.as_fd(), content.as_bytes())?;
+    lseek(fd.as_raw_fd(), 0, Whence::SeekSet).map_err(io::Error::from)?;
+    Ok(fd)
+}
+
+fn build_child_env(slave_tty: &Path) -> io::Result<Vec<CString>> {
+    let mut env_cstrs = Vec::new();
+    for (k, v) in std::env::vars_os() {
+        if k == "BOSH_PTY" {
+            continue;
+        }
+        let mut entry = Vec::with_capacity(k.len() + 1 + v.len());
+        entry.extend_from_slice(k.as_bytes());
+        entry.push(b'=');
+        entry.extend_from_slice(v.as_bytes());
+        if let Ok(cstr) = CString::new(entry) {
+            env_cstrs.push(cstr);
+        }
+    }
+    let mut bosh_pty = b"BOSH_PTY=".to_vec();
+    bosh_pty.extend_from_slice(slave_tty.as_os_str().as_bytes());
+    env_cstrs.push(CString::new(bosh_pty).map_err(invalid_nul)?);
+    Ok(env_cstrs)
+}
+
+#[allow(unsafe_code)]
+fn spawn_child_bash(
+    master_fd: RawFd,
+    slave_fd: RawFd,
+    bash_cstr: &CStr,
+    argv_cstrs: &[CString],
+    env_cstrs: &[CString],
+) -> io::Result<Pid> {
+    // SAFETY: Only async-signal-safe calls (`setsid`, `ioctl`, `dup2`, `close`,
+    // `execve`) execute in the child branch between `fork` and `execve`.
+    match unsafe { fork() }.map_err(io::Error::from)? {
+        ForkResult::Parent { child } => Ok(child),
+        ForkResult::Child => {
+            let _ = setsid();
+            // SAFETY: `slave_fd` is a valid open PTY slave descriptor in the child.
+            let _ = unsafe { tiocsctty(slave_fd, 0) };
+            let _ = dup2(slave_fd, nix::libc::STDIN_FILENO);
+            let _ = dup2(slave_fd, nix::libc::STDOUT_FILENO);
+            let _ = dup2(slave_fd, nix::libc::STDERR_FILENO);
+            if slave_fd > 2 {
+                // SAFETY: `slave_fd` is duplicated onto stdio and no longer needed.
+                let _ = unsafe { nix::libc::close(slave_fd) };
+            }
+            if master_fd > 2 {
+                // SAFETY: Child must not hold the PTY master descriptor open.
+                let _ = unsafe { nix::libc::close(master_fd) };
+            }
+            let _ = execve(bash_cstr, argv_cstrs, env_cstrs);
+            // SAFETY: `_exit` terminates the failed child without flushing parent stdio.
+            unsafe { nix::libc::_exit(127) };
+        }
+    }
+}
+
+struct SessionCtx {
+    state: WrapperState,
+    alt_screen: bool,
+    type_ahead_pending: bool,
+    buffer: LineBuffer,
+    rendered_cursor_col: usize,
+    decoder: KeyDecoder,
+    parser: StreamParser,
+}
+
+impl SessionCtx {
+    fn new(nonce: String) -> Self {
+        Self {
+            state: WrapperState::Passthrough,
+            alt_screen: false,
+            type_ahead_pending: false,
+            buffer: LineBuffer::new(),
+            rendered_cursor_col: 0,
+            decoder: KeyDecoder::default(),
+            parser: StreamParser::new(nonce),
+        }
+    }
+}
+
+fn event_loop(master: BorrowedFd<'_>, child_pid: Pid, nonce: String) -> io::Result<u8> {
+    let mut ctx = SessionCtx::new(nonce);
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    let mut buf = [0_u8; 4096];
+
+    loop {
+        handle_pending_signals(stdin.as_fd(), master, child_pid);
+
+        if let WrapperState::Submitting { deadline } = ctx.state {
+            if Instant::now() >= deadline {
+                ctx.state = WrapperState::Passthrough;
+            }
+        }
+
+        let timeout_ms = if matches!(ctx.state, WrapperState::Submitting { .. }) {
+            POLL_SUBMIT_MS
+        } else {
+            POLL_IDLE_MS
+        };
+        let mut fds = [
+            PollFd::new(stdin.as_fd(), PollFlags::POLLIN),
+            PollFd::new(master, PollFlags::POLLIN),
+        ];
+
+        match poll(&mut fds, PollTimeout::from(timeout_ms)) {
+            Ok(_) => {}
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(err) => return Err(io::Error::from(err)),
+        }
+
+        let stdin_revents = fds
+            .first()
+            .and_then(|p| p.revents())
+            .unwrap_or_else(PollFlags::empty);
+        let master_revents = fds
+            .get(1)
+            .and_then(|p| p.revents())
+            .unwrap_or_else(PollFlags::empty);
+
+        if stdin_revents.contains(PollFlags::POLLIN) {
+            let mut stdin_handle = stdin.lock();
+            match stdin_handle.read(&mut buf) {
+                Ok(0) => {}
+                Ok(n) => {
+                    if let Some(chunk) = buf.get(..n) {
+                        process_stdin_bytes(&mut ctx, chunk, master, &mut stdout)?;
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+
+        if master_revents.contains(PollFlags::POLLIN) {
+            match nix::unistd::read(master.as_raw_fd(), &mut buf) {
+                Ok(0) | Err(nix::errno::Errno::EIO) => break,
+                Ok(n) => {
+                    if let Some(chunk) = buf.get(..n) {
+                        process_master_bytes(&mut ctx, chunk, &mut stdout)?;
+                    }
+                }
+                Err(nix::errno::Errno::EINTR) => {}
+                Err(err) => return Err(io::Error::from(err)),
+            }
+        }
+
+        if master_revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
+            break;
+        }
+    }
+
+    wait_child_exit(child_pid)
+}
+
+fn handle_pending_signals(stdin: BorrowedFd<'_>, master: BorrowedFd<'_>, child_pid: Pid) {
+    if SIGWINCH_FLAG.swap(false, Ordering::SeqCst) {
+        sync_winsize(stdin, master);
+    }
+    if SIGHUP_FLAG.swap(false, Ordering::SeqCst) {
+        let _ = killpg(child_pid, Signal::SIGHUP);
+    }
+    if SIGTERM_FLAG.swap(false, Ordering::SeqCst) {
+        let _ = killpg(child_pid, Signal::SIGTERM);
+    }
+}
+
+fn process_stdin_bytes(
+    ctx: &mut SessionCtx,
+    bytes: &[u8],
+    master: BorrowedFd<'_>,
+    stdout: &mut io::Stdout,
+) -> io::Result<()> {
+    if ctx.state != WrapperState::Prompt {
+        if matches!(ctx.state, WrapperState::Passthrough) && !ctx.alt_screen {
+            ctx.type_ahead_pending = true;
+        }
+        return write_all_fd(master, bytes);
+    }
+
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        handle_prompt_stdin(ctx, bytes, master, stdout)
+    }));
+
+    if let Ok(res) = result {
+        res
+    } else {
+        ctx.buffer.clear();
+        ctx.rendered_cursor_col = 0;
+        ctx.state = WrapperState::DegradedPassthrough;
+        write_all_fd(master, bytes)
+    }
+}
+
+fn handle_prompt_stdin(
+    ctx: &mut SessionCtx,
+    bytes: &[u8],
+    master: BorrowedFd<'_>,
+    stdout: &mut io::Stdout,
+) -> io::Result<()> {
+    let events = ctx.decoder.decode(bytes);
+    for event in events {
+        if ctx.state != WrapperState::Prompt {
+            // Remaining bytes after yielding or submitting go straight to Bash.
+            if let KeyEvent::Char(ch) = event {
+                let mut enc = [0_u8; 4];
+                let s = ch.encode_utf8(&mut enc);
+                write_all_fd(master, s.as_bytes())?;
+            } else if let KeyEvent::RawYield(raw) = event {
+                write_all_fd(master, &raw)?;
+            }
+            continue;
+        }
+
+        match event {
+            KeyEvent::Char(ch) => {
+                ctx.buffer.insert_char(ch);
+                redraw_local_line(ctx, stdout)?;
+            }
+            KeyEvent::Backspace => {
+                if ctx.buffer.backspace() {
+                    redraw_local_line(ctx, stdout)?;
+                }
+            }
+            KeyEvent::Delete => {
+                if ctx.buffer.delete_char() {
+                    redraw_local_line(ctx, stdout)?;
+                }
+            }
+            KeyEvent::Left => {
+                if ctx.buffer.move_left() {
+                    redraw_local_line(ctx, stdout)?;
+                }
+            }
+            KeyEvent::Right => {
+                if ctx.buffer.move_right() {
+                    redraw_local_line(ctx, stdout)?;
+                }
+            }
+            KeyEvent::Home => {
+                ctx.buffer.move_home();
+                redraw_local_line(ctx, stdout)?;
+            }
+            KeyEvent::End => {
+                ctx.buffer.move_end();
+                redraw_local_line(ctx, stdout)?;
+            }
+            KeyEvent::Enter => {
+                submit_line_to_bash(ctx, master, stdout)?;
+            }
+            KeyEvent::CtrlC => {
+                stdout.write_all(b"^C\r\n")?;
+                stdout.flush()?;
+                ctx.buffer.clear();
+                ctx.rendered_cursor_col = 0;
+                ctx.state = WrapperState::Passthrough;
+                write_all_fd(master, b"\x03")?;
+            }
+            KeyEvent::CtrlD => {
+                if ctx.buffer.is_empty() {
+                    ctx.state = WrapperState::Passthrough;
+                    write_all_fd(master, b"\x04")?;
+                } else if ctx.buffer.delete_char() {
+                    redraw_local_line(ctx, stdout)?;
+                }
+            }
+            KeyEvent::Tab => {
+                // In Phase 0 Spike #0 there are no suggestions yet, so Tab yields cleanly to Bash.
+                yield_to_bash(ctx, b"\t", master, stdout)?;
+            }
+            KeyEvent::RawYield(raw) => {
+                yield_to_bash(ctx, &raw, master, stdout)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn redraw_local_line(ctx: &mut SessionCtx, stdout: &mut io::Stdout) -> io::Result<()> {
+    let mut seq = String::new();
+    if ctx.rendered_cursor_col > 0 {
+        let _ = write!(seq, "\x1b[{}D", ctx.rendered_cursor_col);
+    }
+    seq.push_str("\x1b[K");
+    seq.push_str(&ctx.buffer.as_string());
+
+    let total_cols = ctx.buffer.display_width();
+    let cursor_cols = ctx.buffer.cursor_display_width();
+    let tail_cols = total_cols.saturating_sub(cursor_cols);
+    if tail_cols > 0 {
+        let _ = write!(seq, "\x1b[{tail_cols}D");
+    }
+
+    stdout.write_all(seq.as_bytes())?;
+    stdout.flush()?;
+    ctx.rendered_cursor_col = cursor_cols;
+    Ok(())
+}
+
+fn clear_local_line(ctx: &mut SessionCtx, stdout: &mut io::Stdout) -> io::Result<()> {
+    let mut seq = String::new();
+    if ctx.rendered_cursor_col > 0 {
+        let _ = write!(seq, "\x1b[{}D", ctx.rendered_cursor_col);
+    }
+    seq.push_str("\x1b[K");
+    stdout.write_all(seq.as_bytes())?;
+    stdout.flush()?;
+    ctx.rendered_cursor_col = 0;
+    Ok(())
+}
+
+fn submit_line_to_bash(
+    ctx: &mut SessionCtx,
+    master: BorrowedFd<'_>,
+    stdout: &mut io::Stdout,
+) -> io::Result<()> {
+    let line = ctx.buffer.as_string();
+    stdout.write_all(b"\r\n")?;
+    stdout.flush()?;
+
+    if line.is_empty() {
+        write_all_fd(master, b"\r")?;
+    } else {
+        let mut payload = Vec::with_capacity(line.len() + 13);
+        payload.extend_from_slice(b"\x1b[200~");
+        payload.extend_from_slice(line.as_bytes());
+        payload.extend_from_slice(b"\x1b[201~\r");
+        write_all_fd(master, &payload)?;
+    }
+
+    ctx.buffer.clear();
+    ctx.rendered_cursor_col = 0;
+    ctx.type_ahead_pending = false;
+    ctx.state = WrapperState::Submitting {
+        deadline: Instant::now() + SUBMIT_TIMEOUT,
+    };
+    Ok(())
+}
+
+fn yield_to_bash(
+    ctx: &mut SessionCtx,
+    trigger_bytes: &[u8],
+    master: BorrowedFd<'_>,
+    stdout: &mut io::Stdout,
+) -> io::Result<()> {
+    clear_local_line(ctx, stdout)?;
+    let line = ctx.buffer.as_string();
+    let after_cursor = ctx.buffer.chars_after_cursor();
+
+    let mut payload = Vec::with_capacity(line.len() + after_cursor * 3 + trigger_bytes.len() + 12);
+    if !line.is_empty() {
+        payload.extend_from_slice(b"\x1b[200~");
+        payload.extend_from_slice(line.as_bytes());
+        payload.extend_from_slice(b"\x1b[201~");
+        for _ in 0..after_cursor {
+            payload.extend_from_slice(b"\x1b[D");
+        }
+    }
+    payload.extend_from_slice(trigger_bytes);
+    write_all_fd(master, &payload)?;
+
+    ctx.buffer.clear();
+    ctx.state = WrapperState::Passthrough;
+    Ok(())
+}
+
+fn process_master_bytes(
+    ctx: &mut SessionCtx,
+    bytes: &[u8],
+    stdout: &mut io::Stdout,
+) -> io::Result<()> {
+    if ctx.state == WrapperState::DegradedPassthrough {
+        stdout.write_all(bytes)?;
+        return stdout.flush();
+    }
+
+    let parsed = ctx.parser.feed(bytes);
+    apply_parsed_chunk(ctx, &parsed, stdout)
+}
+
+fn apply_parsed_chunk(
+    ctx: &mut SessionCtx,
+    parsed: &ParsedChunk,
+    stdout: &mut io::Stdout,
+) -> io::Result<()> {
+    let mut visible_start = 0_usize;
+
+    for (event, offset) in parsed.events_with_offsets() {
+        match event {
+            ProtocolEvent::AltScreenEntered => ctx.alt_screen = true,
+            ProtocolEvent::AltScreenExited => ctx.alt_screen = false,
+            ProtocolEvent::UnsupportedBash(ver) => {
+                flush_range(&parsed.visible, visible_start..parsed.visible.len(), stdout)?;
+                let notice = format!(
+                    "\r\nbosh: Bash {ver} detected (requires 4.4+); running in passthrough mode.\r\n"
+                );
+                stdout.write_all(notice.as_bytes())?;
+                stdout.flush()?;
+                ctx.state = WrapperState::DegradedPassthrough;
+                return Ok(());
+            }
+            ProtocolEvent::CmdStart | ProtocolEvent::Ps2Prompt | ProtocolEvent::PromptStart => {
+                if matches!(ctx.state, WrapperState::Submitting { .. }) {
+                    // Swallow Bash's re-echo of the submitted command before this marker.
+                    visible_start = offset;
+                    ctx.state = WrapperState::Passthrough;
+                }
+            }
+            ProtocolEvent::PromptReady => {
+                if matches!(ctx.state, WrapperState::Submitting { .. }) {
+                    // Empty line / comment where PS0 and prompt_start did not advance past echo.
+                    visible_start = offset;
+                }
+            }
+        }
+    }
+
+    if matches!(ctx.state, WrapperState::Submitting { .. }) {
+        // Still waiting for PS0 / PS2 / prompt_start / prompt_ready: swallow echo chunk.
+        return Ok(());
+    }
+
+    if ctx.state == WrapperState::Prompt && !parsed.visible.is_empty() {
+        // Unexpected child output while idle at prompt (e.g. background job or delayed type-ahead).
+        ctx.buffer.clear();
+        ctx.rendered_cursor_col = 0;
+        ctx.state = WrapperState::Passthrough;
+    }
+
+    flush_range(&parsed.visible, visible_start..parsed.visible.len(), stdout)?;
+
+    // Determine final state after processing all events in this chunk.
+    if let Some((last_event, last_offset)) = parsed.events_with_offsets().last() {
+        if *last_event == ProtocolEvent::PromptReady && !ctx.alt_screen {
+            let trailing_bytes = parsed.visible.len().saturating_sub(last_offset);
+            if ctx.type_ahead_pending || trailing_bytes > 0 {
+                ctx.type_ahead_pending = false;
+                ctx.state = WrapperState::Passthrough;
+            } else {
+                ctx.buffer.clear();
+                ctx.rendered_cursor_col = 0;
+                ctx.state = WrapperState::Prompt;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn flush_range(
+    bytes: &[u8],
+    range: std::ops::Range<usize>,
+    stdout: &mut io::Stdout,
+) -> io::Result<()> {
+    if let Some(slice) = bytes.get(range) {
+        if !slice.is_empty() {
+            stdout.write_all(slice)?;
+            stdout.flush()?;
+        }
+    }
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+fn sync_winsize(from: BorrowedFd<'_>, to: BorrowedFd<'_>) {
+    let mut ws = nix::libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: `tiocgwinsz` and `tiocswinsz` operate on valid `winsize` struct pointers.
+    if unsafe { tiocgwinsz(from.as_raw_fd(), &mut ws) }.is_ok() {
+        let _ = unsafe { tiocswinsz(to.as_raw_fd(), &ws) };
+    }
+}
+
+fn write_all_fd(fd: BorrowedFd<'_>, mut data: &[u8]) -> io::Result<()> {
+    while !data.is_empty() {
+        match write(fd, data) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short write to fd",
+                ));
+            }
+            Ok(written) => {
+                data = data.get(written..).unwrap_or_default();
+            }
+            Err(nix::errno::Errno::EINTR) => {}
+            Err(err) => return Err(io::Error::from(err)),
+        }
+    }
+    Ok(())
+}
+
+fn wait_child_exit(child_pid: Pid) -> io::Result<u8> {
+    loop {
+        match waitpid(child_pid, Some(WaitPidFlag::empty())) {
+            Ok(WaitStatus::Exited(_, code)) => {
+                return Ok(u8::try_from(code).unwrap_or(1));
+            }
+            Ok(WaitStatus::Signaled(_, sig, _)) => {
+                let code = 128_i32 + (sig as i32);
+                return Ok(u8::try_from(code).unwrap_or(1));
+            }
+            Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+            Err(nix::errno::Errno::ECHILD) => return Ok(0),
+            Err(err) => return Err(io::Error::from(err)),
+        }
+    }
+}
+
+fn invalid_nul(err: std::ffi::NulError) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, err)
+}

@@ -1,0 +1,45 @@
+# AGENTS.md — `bosh`
+
+**bosh** (*Berat Ölmez Shell*), Linux VM'ler için tek static binary (`musl`) olarak derlenen, mevcut `/bin/bash` oturumunu bozmadan saran, yazarken canlı soluk öneri ve orta dizin dahil typo-tolerant tamamlama sağlayan hafif bir PTY shell wrapper'dır.
+
+## Modül Haritası
+
+- `src/cli.rs` — CLI argümanları (`--version`, `-l`/`--login`, `-c` passthrough) ve giriş.
+- `src/protocol/mod.rs` — Oturuma özel nonce'lu `OSC 7337` stream ayrıştırıcı ve alternate-screen dedektörü (platform bağımsız).
+- `src/parser/` — Tırnak/escape/pipe/`sudo`/redirection tokenizer, `cd a && cat b` sanal `cwd` takibi ve komut rol/tehlike tablosu.
+- `src/engine/` — Ağırlıklı Damerau-Levenshtein (QWERTY + TR-ASCII, rakam farkı yasak), mid-path beam search (`K = 3`), `$PATH`+builtin+alias indeksi, `HISTCONTROL=ignorespace` uyumlu geçmiş, sıralayıcı.
+- `src/editor/` — `unicode-width` tabanlı UTF-8 güvenli satır tamponu ve minimal ANSI hayalet öneri çizicisi.
+- `src/fs_cache.rs` — Arka plan thread'li, zaman aşımlı (`30 ms` / `150 ms`) ve max `5.000` girdili non-blocking dizin cache'i.
+- `src/pty/` — `#[cfg(target_os = "linux")]` altında izole Linux `openpty`, `memfd_create` `--rcfile` hook, `termios` ham mod ve sinyal yönetimi.
+
+## Değişmez Mühendislik ve Güvenlik Kuralları
+
+1. **Linter ve Panic Politikası (`Cargo.toml`):**
+   - `clippy::all = "deny"`, `clippy::pedantic = "warn"`, `unwrap_used = "deny"`, `panic = "deny"`, `indexing_slicing = "deny"`, `string_slice = "deny"`.
+   - Release profili `panic = "unwind"` kullanır; editor/engine çağrıları `catch_unwind` ile sarılarak herhangi bir iç hata anında oturumu öldürmek yerine kalıcı `DEGRADED_PASSTHROUGH` moduna geçer.
+2. **Protokol ve OSC Injection Koruması:**
+   - Her oturum başında CSPRNG'den 64-bit rastgele hex nonce üretilir; yalnızca `\e]7337;bosh;<nonce>;<event>\x07` (veya ST `\e\\`) işaretçileri kabul edilir (`prompt_start`, `prompt_ready`, `cmd_start` via `PS0`, `ps2` via `PS2` başlangıcı, `unsupported_bash`).
+   - `Enter` ile Bash'e teslim bracketed paste (`\e[200~...\e[201~\r`) ile yapılır; `SUBMITTING` durumunda bash echo'su `cmd_start`, `ps2`, `prompt_start`, `prompt_ready` veya 150 ms zaman aşımına kadar yutulur.
+3. **Bash'e Devir, Type-Ahead ve Recursion Koruması:**
+   - Öneri yokken `Tab` veya yönetilmeyen bir tuş (`Ctrl+R`, `Esc` vb.) geldiğinde satır ve imleç konumu (`\e[D` deltasıyla) Bash Readline'a aktarılıp sonraki `prompt_ready`'ye kadar `PASSTHROUGH` kalınır (`Yield to Bash`).
+   - Komut çalışırken gelen type-ahead veya beklenmedik child çıktısı tespit edildiğinde o prompt'ta `PASSTHROUGH` kalınır.
+   - `BOSH_PTY=<slave_pty>` ile yalnızca aynı PTY içindeki özyineleme engellenir; yeni `tmux` pane'leri sorunsuz çalışır. `SIGHUP`, `SIGTERM` ve `SIGWINCH` child süreç grubuna iletilir.
+4. **Yanlış Düzeltme ve Veri Güvenliği:**
+   - `Enter` asla kabul edilmemiş typo düzeltmesini otomatik uygulamaz.
+   - Rakam farkları (`dspace7` ≠ `dspace9`), uzak yollar (`ssh`/`scp`/`rsync` remote/`docker exec`), kabuk genişletmeleri (`$VAR`, `*.log`, `{a,b}`) ve URL'ler düzeltilmez.
+   - `Incomplete` (`EACCES`, `5.000` sınırı veya zaman aşımı) dizinlerde typo önerisi bastırılır.
+   - `HISTCONTROL=ignorespace` uyulur; öneriler ekrana yazılmadan ANSI dizilerinden temizlenir ve satıra eklenirken güvenli tek tırnakla (`'...'`) kaçışlanır.
+
+## Geliştirme, Lint ve Test Komutları
+
+```bash
+# Yerel / Docker içinde tam kalite kapısı
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+
+# Docker (bosh-dev) ile Windows üzerinden Linux PTY testleri ve static musl build
+docker build -f Dockerfile.dev -t bosh-dev .
+docker run --rm -v "${PWD}:/workspace" bosh-dev bash -c "cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test"
+docker run --rm -v "${PWD}:/workspace" bosh-dev bash -c "cargo build --release --target x86_64-unknown-linux-musl"
+```
