@@ -64,7 +64,7 @@ class PtyRunner:
 
         with open(self.histfile, "w", encoding="utf-8") as fh:
             fh.write(
-                "pm2 logs app --lines 200 --timestamp --raw --nostream --err --out "
+                "echo long-smoke-entry --lines 200 --timestamp --raw --nostream --err --out "
                 "--filter-very-long-history-entry-that-exceeds-120-terminal-columns-easily\n"
                 "docker logs -f api\n"
                 " echo hidden_ignorespace_secret_999\n"
@@ -204,15 +204,15 @@ def run_suite(bin_path: str, cols: int, rows: int) -> int:
         )
 
         # 2. Fix 1: PS1-aware history ghost truncation (never wraps >= cols)
-        runner.send(b"pm2")
-        pm2_raw = runner.drain(idle_s=0.18, max_s=1.5)
-        pm2_frame = last_frame(pm2_raw)
+        runner.send(b"echo long-")
+        long_raw = runner.drain(idle_s=0.18, max_s=1.5)
+        long_frame = last_frame(long_raw)
         budget = cols - (ps1_cols % cols) - 1
-        pm2_ok = pm2_frame.startswith("pm2") and len(pm2_frame) <= budget and "…" in pm2_frame
+        long_ok = long_frame.startswith("echo long-") and len(long_frame) <= budget and "…" in long_frame
         record(
             "ps1_width_ghost_wrap",
-            pm2_ok,
-            f"len={len(pm2_frame)} <= budget={budget}, frame={pm2_frame!r}",
+            long_ok,
+            f"len={len(long_frame)} <= budget={budget}, frame={long_frame!r}",
         )
 
         # 3. Fix 3: Ctrl+C prints single ^C (not double)
