@@ -68,7 +68,14 @@ impl Drop for TempWorkspace {
     }
 }
 
+fn trace(tag: &str, msg: &str) {
+    if std::env::var_os("BOSH_TEST_TRACE").is_some() {
+        eprintln!("[bosh-trace:{tag}] {msg}");
+    }
+}
+
 struct PtySession {
+    tag: String,
     master: OwnedFd,
     child: Child,
     ws: TempWorkspace,
@@ -79,9 +86,11 @@ impl PtySession {
     #[allow(unsafe_code)]
     fn spawn(tag: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let ws = TempWorkspace::new(tag)?;
+        trace(tag, "spawn: acquiring lock");
         let spawn_guard = SPAWN_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        trace(tag, "spawn: openpty");
         let pty = openpty(None, None)?;
         let slave_raw = pty.slave.as_raw_fd();
         let master_raw = pty.master.as_raw_fd();
@@ -119,11 +128,15 @@ impl PtySession {
             });
         }
 
+        trace(tag, "spawn: cmd.spawn");
         let child = cmd.spawn()?;
+        let child_id = child.id();
         drop(pty.slave);
         drop(spawn_guard);
+        trace(tag, &format!("spawn: done (pid={child_id})"));
 
         Ok(Self {
+            tag: tag.to_string(),
             master: pty.master,
             child,
             ws,
@@ -132,7 +145,9 @@ impl PtySession {
     }
 
     fn send(&self, bytes: &[u8]) -> io::Result<()> {
+        trace(&self.tag, &format!("send: start ({} bytes)", bytes.len()));
         let mut rest = bytes;
+        let deadline = Instant::now() + Duration::from_secs(3);
         while !rest.is_empty() {
             match write(self.master.as_fd(), rest) {
                 Ok(0) => {
@@ -145,6 +160,12 @@ impl PtySession {
                     rest = rest.get(n..).unwrap_or_default();
                 }
                 Err(nix::errno::Errno::EAGAIN) => {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out writing to test PTY",
+                        ));
+                    }
                     let mut pfd = [PollFd::new(self.master.as_fd(), PollFlags::POLLOUT)];
                     let _ = poll(&mut pfd, PollTimeout::from(50_u16));
                 }
@@ -152,6 +173,7 @@ impl PtySession {
                 Err(err) => return Err(io::Error::from(err)),
             }
         }
+        trace(&self.tag, "send: done");
         Ok(())
     }
 
@@ -163,10 +185,12 @@ impl PtySession {
         let start_len = self.transcript.len();
         let deadline = Instant::now() + timeout;
         let mut buf = [0_u8; 4096];
+        trace(&self.tag, &format!("read_until: start '{needle}'"));
 
         loop {
             if let Some(recent) = self.transcript.get(start_len..) {
                 if recent.contains(needle) {
+                    trace(&self.tag, &format!("read_until: matched '{needle}'"));
                     return Ok(recent.to_string());
                 }
             }
@@ -189,6 +213,12 @@ impl PtySession {
                 .first()
                 .and_then(|p| p.revents())
                 .unwrap_or_else(PollFlags::empty);
+            if !revents.is_empty() {
+                trace(
+                    &self.tag,
+                    &format!("read_until: poll -> revents={revents:?}"),
+                );
+            }
 
             let mut saw_data = false;
             loop {
@@ -221,11 +251,13 @@ impl PtySession {
     }
 
     fn exit_cleanly(mut self) -> TestResult {
+        trace(&self.tag, "exit_cleanly: start");
         self.send(b"exit 0\r")?;
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             if let Some(status) = self.child.try_wait()? {
                 assert!(status.success(), "bosh exited with {status}");
+                trace(&self.tag, "exit_cleanly: done");
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -239,10 +271,12 @@ impl PtySession {
 
 impl Drop for PtySession {
     fn drop(&mut self) {
+        trace(&self.tag, "drop: start");
         if let Ok(None) = self.child.try_wait() {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+        trace(&self.tag, "drop: done");
     }
 }
 

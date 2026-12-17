@@ -130,6 +130,7 @@ impl PtyHarness {
 
     fn send(&self, bytes: &[u8]) -> io::Result<()> {
         let mut rest = bytes;
+        let deadline = Instant::now() + Duration::from_secs(3);
         while !rest.is_empty() {
             match write(self.master.as_fd(), rest) {
                 Ok(0) => {
@@ -142,6 +143,12 @@ impl PtyHarness {
                     rest = rest.get(n..).unwrap_or_default();
                 }
                 Err(nix::errno::Errno::EAGAIN) => {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "timed out writing to test PTY",
+                        ));
+                    }
                     let mut pfd = [PollFd::new(self.master.as_fd(), PollFlags::POLLOUT)];
                     let _ = poll(&mut pfd, PollTimeout::from(50_u16));
                 }
