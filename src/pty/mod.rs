@@ -55,6 +55,7 @@ static SAVED_TERMIOS: Mutex<Option<Termios>> = Mutex::new(None);
 static SIGWINCH_FLAG: AtomicBool = AtomicBool::new(false);
 static SIGHUP_FLAG: AtomicBool = AtomicBool::new(false);
 static SIGTERM_FLAG: AtomicBool = AtomicBool::new(false);
+static SIGCHLD_FLAG: AtomicBool = AtomicBool::new(false);
 
 nix::ioctl_read_bad!(tiocgwinsz, nix::libc::TIOCGWINSZ, nix::libc::winsize);
 nix::ioctl_write_ptr_bad!(tiocswinsz, nix::libc::TIOCSWINSZ, nix::libc::winsize);
@@ -331,6 +332,10 @@ extern "C" fn handle_sigterm(_: nix::libc::c_int) {
     SIGTERM_FLAG.store(true, Ordering::SeqCst);
 }
 
+extern "C" fn handle_sigchld(_: nix::libc::c_int) {
+    SIGCHLD_FLAG.store(true, Ordering::SeqCst);
+}
+
 #[allow(unsafe_code)]
 fn install_signal_handlers() -> io::Result<()> {
     let winch_action = SigAction::new(
@@ -348,12 +353,18 @@ fn install_signal_handlers() -> io::Result<()> {
         SaFlags::SA_RESTART,
         SigSet::empty(),
     );
+    let chld_action = SigAction::new(
+        SigHandler::Handler(handle_sigchld),
+        SaFlags::empty(),
+        SigSet::empty(),
+    );
 
     // SAFETY: Signal handlers only perform async-signal-safe atomic stores.
     unsafe {
         sigaction(Signal::SIGWINCH, &winch_action).map_err(io::Error::from)?;
         sigaction(Signal::SIGHUP, &hup_action).map_err(io::Error::from)?;
         sigaction(Signal::SIGTERM, &term_action).map_err(io::Error::from)?;
+        sigaction(Signal::SIGCHLD, &chld_action).map_err(io::Error::from)?;
     }
     Ok(())
 }
@@ -812,6 +823,45 @@ fn load_initial_history(home_dir: Option<&Path>) -> HistoryStore {
     }
 }
 
+fn drain_master(
+    ctx: &mut SessionCtx,
+    master_fd: RawFd,
+    buf: &mut [u8],
+    stdout: &mut io::Stdout,
+) -> io::Result<bool> {
+    loop {
+        match nix::unistd::read(master_fd, buf) {
+            Ok(0) | Err(nix::errno::Errno::EIO) => return Ok(true),
+            Ok(n) => {
+                if let Some(chunk) = buf.get(..n) {
+                    process_master_bytes(ctx, chunk, stdout)?;
+                }
+            }
+            Err(nix::errno::Errno::EAGAIN) => return Ok(false),
+            Err(nix::errno::Errno::EINTR) => {}
+            Err(err) => return Err(io::Error::from(err)),
+        }
+    }
+}
+
+fn try_reap_child(child_pid: Pid) -> io::Result<Option<u8>> {
+    loop {
+        match waitpid(child_pid, Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::Exited(_, code)) => {
+                return Ok(Some(u8::try_from(code).unwrap_or(1)));
+            }
+            Ok(WaitStatus::Signaled(_, sig, _)) => {
+                let code = 128_i32 + (sig as i32);
+                return Ok(Some(u8::try_from(code).unwrap_or(1)));
+            }
+            Ok(_) => return Ok(None),
+            Err(nix::errno::Errno::EINTR) => {}
+            Err(nix::errno::Errno::ECHILD) => return Ok(Some(0)),
+            Err(err) => return Err(io::Error::from(err)),
+        }
+    }
+}
+
 fn event_loop(
     master: OwnedFd,
     child_pid: Pid,
@@ -822,6 +872,7 @@ fn event_loop(
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut buf = [0_u8; 4096];
+    SIGCHLD_FLAG.store(false, Ordering::SeqCst);
 
     loop {
         if handle_pending_signals(&mut ctx, stdin.as_fd(), master.as_fd(), child_pid) {
@@ -851,67 +902,69 @@ fn event_loop(
             PollFd::new(master.as_fd(), PollFlags::POLLIN),
         ];
 
-        match poll(&mut fds, PollTimeout::from(timeout_ms)) {
-            Ok(_) => {}
-            Err(nix::errno::Errno::EINTR) => continue,
+        let poll_interrupted = match poll(&mut fds, PollTimeout::from(timeout_ms)) {
+            Ok(_) => false,
+            Err(nix::errno::Errno::EINTR) => true,
             Err(err) => return Err(io::Error::from(err)),
-        }
+        };
 
-        let stdin_revents = fds
-            .first()
-            .and_then(|p| p.revents())
-            .unwrap_or_else(PollFlags::empty);
-        let master_revents = fds
-            .get(1)
-            .and_then(|p| p.revents())
-            .unwrap_or_else(PollFlags::empty);
+        if !poll_interrupted {
+            let stdin_revents = fds
+                .first()
+                .and_then(|p| p.revents())
+                .unwrap_or_else(PollFlags::empty);
+            let master_revents = fds
+                .get(1)
+                .and_then(|p| p.revents())
+                .unwrap_or_else(PollFlags::empty);
 
-        if stdin_revents.contains(PollFlags::POLLIN) {
-            let mut stdin_handle = stdin.lock();
-            match stdin_handle.read(&mut buf) {
-                Ok(0) => {
-                    forward_hangup(child_pid);
-                    break;
-                }
-                Ok(n) => {
-                    if let Some(chunk) = buf.get(..n) {
-                        process_stdin_bytes(&mut ctx, chunk, master.as_fd(), &mut stdout)?;
+            if stdin_revents.contains(PollFlags::POLLIN) {
+                let mut stdin_handle = stdin.lock();
+                match stdin_handle.read(&mut buf) {
+                    Ok(0) => {
+                        forward_hangup(child_pid);
+                        break;
                     }
+                    Ok(n) => {
+                        if let Some(chunk) = buf.get(..n) {
+                            process_stdin_bytes(&mut ctx, chunk, master.as_fd(), &mut stdout)?;
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) if err.raw_os_error() == Some(nix::libc::EIO) => {
+                        forward_hangup(child_pid);
+                        break;
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-                Err(err) if err.raw_os_error() == Some(nix::libc::EIO) => {
-                    forward_hangup(child_pid);
-                    break;
-                }
-                Err(err) => return Err(err),
             }
-        }
 
-        if stdin_revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL) {
-            forward_hangup(child_pid);
+            if stdin_revents
+                .intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL)
+            {
+                forward_hangup(child_pid);
+                break;
+            }
+
+            if drain_master(&mut ctx, master.as_raw_fd(), &mut buf, &mut stdout)? {
+                break;
+            }
+
+            if master_revents
+                .intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL)
+            {
+                break;
+            }
+        } else if drain_master(&mut ctx, master.as_raw_fd(), &mut buf, &mut stdout)? {
             break;
         }
 
-        loop {
-            match nix::unistd::read(master.as_raw_fd(), &mut buf) {
-                Ok(0) | Err(nix::errno::Errno::EIO) => {
-                    drop(master);
-                    return wait_child_exit(child_pid);
-                }
-                Ok(n) => {
-                    if let Some(chunk) = buf.get(..n) {
-                        process_master_bytes(&mut ctx, chunk, &mut stdout)?;
-                    }
-                }
-                Err(nix::errno::Errno::EAGAIN) => break,
-                Err(nix::errno::Errno::EINTR) => {}
-                Err(err) => return Err(io::Error::from(err)),
+        if SIGCHLD_FLAG.swap(false, Ordering::SeqCst) {
+            if let Some(code) = try_reap_child(child_pid)? {
+                let _ = drain_master(&mut ctx, master.as_raw_fd(), &mut buf, &mut stdout);
+                drop(master);
+                return Ok(code);
             }
-        }
-
-        if master_revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL)
-        {
-            break;
         }
     }
 
