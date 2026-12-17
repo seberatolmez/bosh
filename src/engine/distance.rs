@@ -88,6 +88,12 @@ fn folded_prefix_cost(q: &[char], c: &[char]) -> Option<f64> {
 }
 
 fn subsequence_cost(q: &[char], c: &[char]) -> Option<f64> {
+    if let (Some(&q0), Some(&c0)) = (q.first(), c.first()) {
+        if char_sub_cost(q0, c0) >= 0.5 {
+            return None;
+        }
+    }
+
     let mut ci = 0_usize;
     let mut skipped = 0_usize;
     let mut fold_penalty = 0.0_f64;
@@ -121,12 +127,12 @@ fn subsequence_cost(q: &[char], c: &[char]) -> Option<f64> {
         skipped += rest.len();
     }
 
-    if skipped > q.len() + 2 {
+    if skipped > q.len() {
         return None;
     }
 
-    let extra_penalty = (f64::from(u32::try_from(skipped).unwrap_or(u32::MAX)) * 0.02).min(0.09);
-    Some(0.5 + extra_penalty + fold_penalty)
+    let extra_penalty = f64::from(u32::try_from(skipped).unwrap_or(u32::MAX)) * 0.06;
+    Some(0.52 + extra_penalty + fold_penalty)
 }
 
 fn weighted_damerau_levenshtein(q: &[char], c: &[char], threshold: f64) -> Option<f64> {
@@ -178,7 +184,7 @@ fn weighted_damerau_levenshtein(q: &[char], c: &[char], threshold: f64) -> Optio
                     let c1 = char_sub_cost(q_prev, cc);
                     let c2 = char_sub_cost(qc, c_prev);
                     if c1 < 0.5 && c2 < 0.5 {
-                        let trans = get_cell(&dp, width, i - 2, j - 2) + 0.6 + (c1 + c2) * 0.5;
+                        let trans = get_cell(&dp, width, i - 2, j - 2) + 0.55 + (c1 + c2) * 0.5;
                         best = best.min(trans);
                     }
                 }
@@ -317,7 +323,7 @@ mod tests {
 
         let trans = score("reops", "repos");
         assert!(
-            trans.is_some_and(|s| (0.55..=0.65).contains(&s)),
+            trans.is_some_and(|s| (0.54..=0.65).contains(&s)),
             "got {trans:?}"
         );
 
@@ -351,5 +357,29 @@ mod tests {
         assert_eq!(score(".", "w"), None);
         assert_eq!(score("a", "b"), None);
         assert_eq!(score("d", "dspace9"), Some(0.1));
+    }
+
+    #[test]
+    fn adjacent_transposition_beats_scattered_subsequences() {
+        let grep = score("gerp", "grep");
+        assert!(
+            grep.is_some_and(|s| (0.54..=0.56).contains(&s)),
+            "got {grep:?}"
+        );
+
+        for distractor in [
+            "gearp",
+            "getrlimit",
+            "pgrep",
+            "gpg-error",
+            "dpkg-genbuildinfo",
+            "getpeername",
+        ] {
+            let other = score("gerp", distractor);
+            assert!(
+                other.is_none_or(|o| grep.is_some_and(|g| g < o)),
+                "expected grep ({grep:?}) < {distractor} ({other:?})"
+            );
+        }
     }
 }

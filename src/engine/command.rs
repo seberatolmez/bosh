@@ -235,4 +235,68 @@ mod tests {
         let q_matches = index.suggest("q", MAX_COMMAND_CANDIDATES);
         assert_eq!(q_matches, Vec::<CommandMatch>::new());
     }
+
+    #[test]
+    fn common_linux_admin_typos_resolve_without_history_bias() {
+        let index = CommandIndex::from_parts(
+            [
+                "cat",
+                "chmod",
+                "chfn",
+                "cp",
+                "curl",
+                "docker",
+                "dockerd",
+                "dpkg-genbuildinfo",
+                "egrep",
+                "fgrep",
+                "getcap",
+                "getconf",
+                "getent",
+                "getopt",
+                "git",
+                "git-receive-pack",
+                "gperf",
+                "gpg-error",
+                "grep",
+                "gsettings",
+                "ls",
+                "mkdir",
+                "nano",
+                "pgrep",
+                "pwd",
+                "rgrep",
+                "sleep",
+                "systemctl",
+                "systemd-analyze",
+                "tail",
+                "zgrep",
+            ]
+            .into_iter()
+            .map(ToString::to_string),
+            HashMap::new(),
+        );
+
+        for (typo, expected) in [
+            ("gerp", "grep"),
+            ("gti", "git"),
+            ("cta", "cat"),
+            ("tial", "tail"),
+            ("naon", "nano"),
+            ("mkdri", "mkdir"),
+            ("dokcer", "docker"),
+            ("systmectl", "systemctl"),
+            ("chmdo", "chmod"),
+            ("pdw", "pwd"),
+            // Prefix (`sleep`) always outranks transposition (`ls`).
+            ("sl", "sleep"),
+        ] {
+            let matches = index.suggest(typo, MAX_COMMAND_CANDIDATES);
+            assert_eq!(
+                matches.first().map(|m| m.name.as_str()),
+                Some(expected),
+                "for {typo:?} got {matches:?}"
+            );
+        }
+    }
 }
