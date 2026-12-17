@@ -553,6 +553,7 @@ impl RcfileHandle {
     }
 
     #[cfg(test)]
+    #[cfg_attr(not(target_os = "linux"), allow(clippy::unnecessary_wraps))]
     fn temp_path(&self) -> Option<&Path> {
         match self {
             #[cfg(target_os = "linux")]
