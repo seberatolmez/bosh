@@ -1,6 +1,6 @@
 [package]
 name = "bosh"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.75"
 description = "Typo-tolerant live ghost-suggestion shell wrapper for Linux VMs"
