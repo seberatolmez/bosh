@@ -12,7 +12,7 @@
 
 ## Why `bosh`?
 
-Standard Bash `<Tab>` stops working the moment one character in an earlier directory segment is mistyped (`cd dsaoce9/reps` gives nothing). Switching remote VMs to Zsh/Fish means maintaining dotfiles everywhere, and post-error tools like `thefuck` only help *after* a command fails.
+Standard Bash `<Tab>` stops working the moment one character in an earlier directory segment is mistyped (`cd srv/paymnts/confgs` gives nothing). Switching remote VMs to Zsh/Fish means maintaining dotfiles everywhere, and post-error tools like `thefuck` only help *after* a command fails.
 
 `bosh` ships as a **single ~680 KB static Rust binary** that wraps your existing `/bin/bash` over a lightweight PTY. No dotfiles, no root access, no SSH client lock-in — and whenever `bosh` has nothing to add, it gets out of your way cleanly.
 
@@ -71,7 +71,7 @@ Standard Bash `<Tab>` stops working the moment one character in an earlier direc
 | Guard | Behavior |
 | :--- | :--- |
 | **No auto-fix on `Enter`** | Unaccepted typo fixes are **never** rewritten when submitting a command. |
-| **Strict digit protection** | Never fixes across numbers (`v1` will never suggest `v3`; `log.1` stays `log.1`). |
+| **Strict digit protection** | Never fixes across numbers (`v3` will never suggest `v1` or `v2`; `log.1` stays `log.1`). |
 | **Destructive `⚠` warning** | Highlights typo suggestions for `rm`, `rmdir`, `mv`, `dd`, `kill`, `chmod`, `chown`, etc. in red (`⚠`). |
 | **New-target protection** | Commands like `mkdir` and `touch` only correct parent directories, leaving the new target name untouched. |
 | **Remote & expansion guard** | Skips remote targets (`ssh`, `scp`, `rsync`, `docker exec`), `$VAR`, globs (`*.log`), braces, and URLs. |
@@ -80,10 +80,16 @@ Standard Bash `<Tab>` stops working the moment one character in an earlier direc
 
 ## Quick Install (Linux x86_64 & arm64)
 
-Download the static release binary directly onto your VM (no root or Rust toolchain required):
+Download the static release binary directly onto your Linux VM or machine (no root or Rust toolchain required):
 
 ```bash
+OS=$(uname -s)
 ARCH=$(uname -m)
+if [ "$OS" != "Linux" ]; then
+  echo "Prebuilt binaries currently target Linux only (macOS support is on the roadmap)."
+  exit 1
+fi
+
 case "$ARCH" in
   x86_64)        ASSET="bosh-linux-x86_64" ;;
   aarch64|arm64) ASSET="bosh-linux-aarch64" ;;
@@ -146,6 +152,10 @@ python3 scripts/smoke_pty.py --bin target/x86_64-unknown-linux-musl/release/bosh
 ```
 
 For architectural invariants and layout, see [AGENTS.md](AGENTS.md).
+
+## Contributing
+
+Issues and pull requests are welcome! Before opening a PR, please verify formatting, strict Clippy lints (`unwrap_used`/`panic`/`indexing_slicing`/`string_slice` denied), and the Linux PTY integration tests via `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test`.
 
 ## License
 
