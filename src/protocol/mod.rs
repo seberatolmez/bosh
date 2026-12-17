@@ -3,7 +3,8 @@
 //! Ignores forged OSC markers emitted by untrusted program output (such as
 //! `cat` on malicious files) by verifying the per-session 64-bit random hex nonce.
 
-const MAX_ESCAPE_BUF: usize = 512;
+const MAX_OSC_BUF: usize = 8192;
+const MAX_CSI_BUF: usize = 512;
 const OSC_BOSH_PREFIX: &[u8] = b"7337;bosh;";
 
 /// Events extracted from the child Bash PTY output stream.
@@ -19,6 +20,8 @@ pub enum ProtocolEvent {
     CmdStart,
     /// Bash entered a secondary continuation prompt (`PS2`).
     Ps2Prompt,
+    /// Child Bash reported its current working directory (`$PWD`).
+    Cwd(String),
     /// Bash version is below 4.4 and cannot support full `bosh` hooks.
     UnsupportedBash(String),
     /// Child entered alternate screen buffer (`\e[?1049h` / `\e[?47h` / `\e[?1047h`).
@@ -146,7 +149,7 @@ impl StreamParser {
                         buf,
                         esc_seen: true,
                     };
-                } else if buf.len() >= MAX_ESCAPE_BUF {
+                } else if buf.len() >= MAX_OSC_BUF {
                     flush_raw_osc(&buf, false, out);
                     out.visible.push(byte);
                 } else {
@@ -166,7 +169,7 @@ impl StreamParser {
                     if let Some(ev) = detect_alt_screen(&buf, byte) {
                         out.push_event(ev);
                     }
-                } else if (0x20..=0x3f).contains(&byte) && buf.len() < MAX_ESCAPE_BUF {
+                } else if (0x20..=0x3f).contains(&byte) && buf.len() < MAX_CSI_BUF {
                     buf.push(byte);
                     self.state = ParserState::Csi { buf };
                 } else {
@@ -209,10 +212,48 @@ impl StreamParser {
             "prompt_ready" => Some(ProtocolEvent::PromptReady),
             "cmd_start" => Some(ProtocolEvent::CmdStart),
             "ps2" => Some(ProtocolEvent::Ps2Prompt),
-            _ => payload
-                .strip_prefix("unsupported_bash;")
-                .map(|ver| ProtocolEvent::UnsupportedBash(ver.to_string())),
+            _ => {
+                if let Some(encoded) = payload.strip_prefix("cwd;") {
+                    Some(ProtocolEvent::Cwd(percent_decode(encoded)))
+                } else {
+                    payload
+                        .strip_prefix("unsupported_bash;")
+                        .map(|ver| ProtocolEvent::UnsupportedBash(ver.to_string()))
+                }
+            }
         }
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+
+    while let Some(&b) = bytes.get(idx) {
+        if b == b'%' {
+            if let (Some(&hi), Some(&lo)) = (bytes.get(idx + 1), bytes.get(idx + 2)) {
+                if let (Some(h), Some(l)) = (hex_val(hi), hex_val(lo)) {
+                    out.push((h << 4) | l);
+                    idx += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(b);
+        idx += 1;
+    }
+
+    String::from_utf8(out)
+        .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -307,5 +348,41 @@ mod tests {
                 ProtocolEvent::AltScreenExited,
             ]
         );
+    }
+
+    #[test]
+    fn parses_authenticated_cwd_with_escapes_spaces_semicolons_and_utf8() {
+        let mut parser = StreamParser::new("n1".to_string());
+        let input = b"\x1b]7337;bosh;n1;cwd;/tmp/my dir;50%25;\xC3\xA7%07%1B%0A%0D\x07";
+        let chunk = parser.feed(input);
+
+        assert_eq!(chunk.visible, b"");
+        assert_eq!(
+            chunk.events,
+            vec![ProtocolEvent::Cwd(
+                "/tmp/my dir;50%;ç\x07\x1b\n\r".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn rejects_forged_cwd_marker() {
+        let mut parser = StreamParser::new("n1".to_string());
+        let forged = b"\x1b]7337;bosh;wrong;cwd;/etc/shadow\x07";
+        let chunk = parser.feed(forged);
+
+        assert_eq!(chunk.events, []);
+        assert_eq!(chunk.visible, forged);
+    }
+
+    #[test]
+    fn parses_long_cwd_over_1024_bytes_without_truncation() {
+        let mut parser = StreamParser::new("n1".to_string());
+        let long_path = format!("/tmp/{}", "a".repeat(1500));
+        let input = format!("\x1b]7337;bosh;n1;cwd;{long_path}\x07");
+        let chunk = parser.feed(input.as_bytes());
+
+        assert_eq!(chunk.visible, b"");
+        assert_eq!(chunk.events, vec![ProtocolEvent::Cwd(long_path)]);
     }
 }

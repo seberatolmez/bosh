@@ -1,27 +1,35 @@
-//! Linux PTY lifecycle, `termios` management, signal forwarding, and
-//! `PROMPT` / `SUBMITTING` / `PASSTHROUGH` / `DEGRADED_PASSTHROUGH` state machine.
+//! Unix PTY lifecycle (Linux & macOS), `termios` management, signal forwarding,
+//! and `PROMPT` / `SUBMITTING` / `PASSTHROUGH` / `DEGRADED_PASSTHROUGH` state machine.
 
 pub mod bash_hook;
 
-use std::ffi::{CStr, CString};
+use std::collections::HashSet;
+use std::ffi::{CStr, CString, OsStr};
+use std::fs::OpenOptions;
 use std::io::{self, IsTerminal as _, Read as _, Write as _};
-use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
+#[cfg(target_os = "linux")]
+use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::pty::openpty;
+#[cfg(target_os = "linux")]
 use nix::sys::memfd::{memfd_create, MemFdCreateFlag};
 use nix::sys::signal::{kill, killpg, sigaction, SaFlags, SigAction, SigHandler, SigSet, Signal};
 use nix::sys::termios::{cfmakeraw, tcgetattr, tcsetattr, SetArg, Termios};
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
-use nix::unistd::{dup2, execve, fork, lseek, setsid, ttyname, write, ForkResult, Pid, Whence};
+use nix::unistd::{dup2, execve, fork, setsid, ttyname, write, ForkResult, Pid};
+#[cfg(target_os = "linux")]
+use nix::unistd::{lseek, Whence};
 
 use crate::editor::{EditorOutcome, EditorSession, KeyInput};
 use crate::engine::command::CommandIndex;
@@ -29,7 +37,13 @@ use crate::engine::history::HistoryStore;
 use crate::fs_cache::{AsyncDirCache, LIVE_READ_TIMEOUT, TAB_READ_TIMEOUT};
 use crate::protocol::{ParsedChunk, ProtocolEvent, StreamParser};
 
-const BASH_BIN: &str = "/bin/bash";
+const FALLBACK_BASH_PATHS: &[&str] = &[
+    "/opt/homebrew/bin/bash",
+    "/usr/local/bin/bash",
+    "/opt/local/bin/bash",
+    "/bin/bash",
+    "/usr/bin/bash",
+];
 const SUBMIT_TIMEOUT: Duration = Duration::from_millis(400);
 const PS1_BUFFER_TIMEOUT: Duration = Duration::from_millis(30);
 const MAX_PS1_BUF: usize = 4096;
@@ -45,7 +59,10 @@ static SIGTERM_FLAG: AtomicBool = AtomicBool::new(false);
 
 nix::ioctl_read_bad!(tiocgwinsz, nix::libc::TIOCGWINSZ, nix::libc::winsize);
 nix::ioctl_write_ptr_bad!(tiocswinsz, nix::libc::TIOCSWINSZ, nix::libc::winsize);
+#[cfg(target_os = "linux")]
 nix::ioctl_write_int_bad!(tiocsctty, nix::libc::TIOCSCTTY);
+#[cfg(not(target_os = "linux"))]
+nix::ioctl_none_bad!(tiocsctty, nix::libc::TIOCSCTTY);
 
 /// Wrapper operational state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -342,23 +359,133 @@ fn install_signal_handlers() -> io::Result<()> {
     Ok(())
 }
 
-/// Launches the wrapped `/bin/bash` session on Linux.
+/// Resolves the best available GNU Bash binary (preferring version `4.4+`).
 ///
-/// Falls back directly to `exec /bin/bash` when stdin/stdout is not a TTY, when
-/// `-c` is passed, or when `BOSH_PTY` matches the current TTY (blocking
-/// same-PTY recursion while allowing nested `tmux` panes).
+/// Honors `BOSH_BASH` if set to an executable path, otherwise searches `PATH`
+/// followed by standard Homebrew/MacPorts/system Bash locations.
+#[must_use]
+pub fn resolve_bash_binary() -> PathBuf {
+    resolve_bash_from(
+        std::env::var_os("BOSH_BASH").as_deref(),
+        std::env::var_os("PATH").as_deref(),
+        std::env::current_exe().ok().as_deref(),
+    )
+}
+
+fn resolve_bash_from(
+    env_override: Option<&OsStr>,
+    path_env: Option<&OsStr>,
+    current_exe: Option<&Path>,
+) -> PathBuf {
+    let self_canonical = current_exe.and_then(|p| std::fs::canonicalize(p).ok());
+
+    if let Some(val) = env_override.filter(|v| !v.is_empty()) {
+        let override_path = PathBuf::from(val);
+        if is_usable_bash_candidate(&override_path, self_canonical.as_deref()) {
+            return override_path;
+        }
+        eprintln!(
+            "bosh: ignoring BOSH_BASH={}: not a usable bash executable",
+            override_path.display()
+        );
+    }
+
+    let mut candidates = Vec::new();
+    let mut seen_raw = HashSet::new();
+    let mut seen_canonical = HashSet::new();
+
+    let path_iter = path_env
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .map(|dir| dir.join("bash"));
+    let fallback_iter = FALLBACK_BASH_PATHS.iter().map(PathBuf::from);
+
+    for cand in path_iter.chain(fallback_iter) {
+        if !seen_raw.insert(cand.clone()) {
+            continue;
+        }
+        if !is_usable_bash_candidate(&cand, self_canonical.as_deref()) {
+            continue;
+        }
+        if let Ok(canon) = std::fs::canonicalize(&cand) {
+            if !seen_canonical.insert(canon) {
+                continue;
+            }
+        }
+        candidates.push(cand);
+    }
+
+    let mut first_fallback: Option<PathBuf> = None;
+    for cand in candidates {
+        if first_fallback.is_none() {
+            first_fallback = Some(cand.clone());
+        }
+        if probe_bash_version(&cand).is_some_and(|ver| ver >= bash_hook::MIN_BASH_VERSION) {
+            return cand;
+        }
+    }
+
+    first_fallback.unwrap_or_else(|| PathBuf::from("/bin/bash"))
+}
+
+fn is_usable_bash_candidate(path: &Path, self_canonical: Option<&Path>) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+        return false;
+    }
+    if let Some(self_exe) = self_canonical {
+        if std::fs::canonicalize(path).is_ok_and(|canon| canon == self_exe) {
+            return false;
+        }
+    }
+    true
+}
+
+fn probe_bash_version(path: &Path) -> Option<(u32, u32)> {
+    let output = Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    parse_bash_version_output(&text)
+}
+
+fn parse_bash_version_output(output: &str) -> Option<(u32, u32)> {
+    let first_line = output.lines().next()?;
+    let after_version = first_line.split("version ").nth(1)?;
+    let mut nums = after_version.split(|c: char| !c.is_ascii_digit());
+    let major = nums.next()?.parse::<u32>().ok()?;
+    let minor = nums.next()?.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+/// Launches the wrapped Bash session on Unix (Linux & macOS).
+///
+/// Falls back directly to `exec` of the resolved Bash binary when stdin/stdout
+/// is not a TTY, when `-c` is passed, or when `BOSH_PTY` matches the current
+/// TTY (blocking same-PTY recursion while allowing nested `tmux` panes).
 pub fn launch_session(args: &[String], is_login: bool) -> ExitCode {
+    let bash_bin = resolve_bash_binary();
+
     if should_exec_raw_bash(args) {
-        return exec_raw_bash(args);
+        return exec_raw_bash(&bash_bin, args);
     }
 
     install_panic_hook();
 
-    match run_pty_session(args, is_login) {
+    match run_pty_session(&bash_bin, args, is_login) {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
-            eprintln!("bosh: falling back to {BASH_BIN} ({err})");
-            exec_raw_bash(args)
+            eprintln!("bosh: falling back to {} ({err})", bash_bin.display());
+            exec_raw_bash(&bash_bin, args)
         }
     }
 }
@@ -380,11 +507,11 @@ fn should_exec_raw_bash(args: &[String]) -> bool {
     false
 }
 
-fn exec_raw_bash(args: &[String]) -> ExitCode {
-    let mut cmd = Command::new(BASH_BIN);
+fn exec_raw_bash(bash_bin: &Path, args: &[String]) -> ExitCode {
+    let mut cmd = Command::new(bash_bin);
     cmd.args(args);
     let err = cmd.exec();
-    eprintln!("bosh: failed to exec {BASH_BIN}: {err}");
+    eprintln!("bosh: failed to exec {}: {err}", bash_bin.display());
     ExitCode::FAILURE
 }
 
@@ -396,21 +523,124 @@ fn install_panic_hook() {
     }));
 }
 
-fn run_pty_session(_args: &[String], is_login: bool) -> io::Result<u8> {
+enum RcfileHandle {
+    #[cfg(target_os = "linux")]
+    Memfd {
+        fd: Option<OwnedFd>,
+        path: String,
+    },
+    TempFile {
+        path: PathBuf,
+    },
+}
+
+impl RcfileHandle {
+    fn rc_arg_cstr(&self) -> io::Result<CString> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Memfd { path, .. } => CString::new(path.as_str()).map_err(invalid_nul),
+            Self::TempFile { path } => {
+                CString::new(path.as_os_str().as_bytes()).map_err(invalid_nul)
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn close_parent_fd(&mut self) {
+        if let Self::Memfd { fd, .. } = self {
+            *fd = None;
+        }
+    }
+
+    #[cfg(test)]
+    fn temp_path(&self) -> Option<&Path> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Memfd { .. } => None,
+            Self::TempFile { path } => Some(path.as_path()),
+        }
+    }
+}
+
+impl Drop for RcfileHandle {
+    fn drop(&mut self) {
+        match self {
+            #[cfg(target_os = "linux")]
+            Self::Memfd { .. } => {}
+            Self::TempFile { path } => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
+fn prepare_rcfile(nonce: &str, is_login: bool) -> io::Result<RcfileHandle> {
+    #[cfg(target_os = "linux")]
+    {
+        let content = bash_hook::generate_rcfile(nonce, is_login, None);
+        match create_rcfile_memfd(&content) {
+            Ok(fd) => {
+                let path = format!("/proc/self/fd/{}", fd.as_raw_fd());
+                return Ok(RcfileHandle::Memfd { fd: Some(fd), path });
+            }
+            Err(err) if err.raw_os_error() == Some(nix::libc::ENOSYS) => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    create_temp_rcfile(nonce, is_login)
+}
+
+fn create_temp_rcfile(nonce: &str, is_login: bool) -> io::Result<RcfileHandle> {
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+
+    for _ in 0..8 {
+        let rand_hex = bash_hook::generate_nonce()?;
+        let path = dir.join(format!("bosh-rc-{pid}-{rand_hex}.sh"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                let content = bash_hook::generate_rcfile(nonce, is_login, Some(&path));
+                if let Err(err) = file
+                    .write_all(content.as_bytes())
+                    .and_then(|()| file.flush())
+                {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(err);
+                }
+                return Ok(RcfileHandle::TempFile { path });
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to create unique temporary rcfile",
+    ))
+}
+
+fn run_pty_session(bash_bin: &Path, _args: &[String], is_login: bool) -> io::Result<u8> {
     let nonce = bash_hook::generate_nonce()?;
-    let rcfile_content = bash_hook::generate_rcfile(&nonce, is_login);
-    let rc_memfd = create_rcfile_memfd(&rcfile_content)?;
-    let rc_path = format!("/proc/self/fd/{}", rc_memfd.as_raw_fd());
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut rcfile = prepare_rcfile(&nonce, is_login)?;
 
     let pty = openpty(None, None).map_err(io::Error::from)?;
     let initial_cols = sync_winsize(io::stdin().as_fd(), pty.master.as_fd());
     let slave_tty_name = ttyname(pty.slave.as_fd()).map_err(io::Error::from)?;
 
-    let bash_cstr = CString::new(BASH_BIN).map_err(invalid_nul)?;
+    let bash_cstr = CString::new(bash_bin.as_os_str().as_bytes()).map_err(invalid_nul)?;
     let argv_cstrs = vec![
         CString::new(if is_login { "-bash" } else { "bash" }).map_err(invalid_nul)?,
         CString::new("--rcfile").map_err(invalid_nul)?,
-        CString::new(rc_path).map_err(invalid_nul)?,
+        rcfile.rc_arg_cstr()?,
         CString::new("-i").map_err(invalid_nul)?,
     ];
     let env_cstrs = build_child_env(&slave_tty_name)?;
@@ -426,13 +656,15 @@ fn run_pty_session(_args: &[String], is_login: bool) -> io::Result<u8> {
     )?;
 
     drop(pty.slave);
-    drop(rc_memfd);
+    #[cfg(target_os = "linux")]
+    rcfile.close_parent_fd();
 
     let _raw_guard = RawModeGuard::enter()?;
     let exit_code = event_loop(pty.master.as_fd(), child_pid, nonce, initial_cols)?;
     Ok(exit_code)
 }
 
+#[cfg(target_os = "linux")]
 fn create_rcfile_memfd(content: &str) -> io::Result<OwnedFd> {
     let name = CString::new("bosh_rcfile").map_err(invalid_nul)?;
     // Omit MFD_CLOEXEC so the child bash process can open /proc/self/fd/<fd> after execve.
@@ -477,7 +709,11 @@ fn spawn_child_bash(
         ForkResult::Child => {
             let _ = setsid();
             // SAFETY: `slave_fd` is a valid open PTY slave descriptor in the child.
+            #[cfg(target_os = "linux")]
             let _ = unsafe { tiocsctty(slave_fd, 0) };
+            // SAFETY: `slave_fd` is a valid open PTY slave descriptor in the child.
+            #[cfg(not(target_os = "linux"))]
+            let _ = unsafe { tiocsctty(slave_fd) };
             let _ = dup2(slave_fd, nix::libc::STDIN_FILENO);
             let _ = dup2(slave_fd, nix::libc::STDOUT_FILENO);
             let _ = dup2(slave_fd, nix::libc::STDERR_FILENO);
@@ -502,7 +738,6 @@ struct SessionCtx {
     ps1_buffer_deadline: Option<Instant>,
     ps1_buf: Vec<u8>,
     ps1_width: usize,
-    child_pid: Pid,
     cwd: PathBuf,
     home_dir: Option<PathBuf>,
     term_cols: usize,
@@ -515,7 +750,7 @@ struct SessionCtx {
 }
 
 impl SessionCtx {
-    fn new(child_pid: Pid, nonce: String, term_cols: usize) -> Self {
+    fn new(nonce: String, term_cols: usize) -> Self {
         let home_dir = std::env::var_os("HOME").map(PathBuf::from);
         let history = load_initial_history(home_dir.as_deref());
         let commands = CommandIndex::from_env_path(
@@ -523,7 +758,7 @@ impl SessionCtx {
             &[],
             history.command_frequencies(),
         );
-        let cwd = read_child_cwd(child_pid);
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
 
         Self {
             state: WrapperState::Passthrough,
@@ -531,7 +766,6 @@ impl SessionCtx {
             ps1_buffer_deadline: None,
             ps1_buf: Vec::new(),
             ps1_width: 0,
-            child_pid,
             cwd,
             home_dir,
             term_cols,
@@ -542,10 +776,6 @@ impl SessionCtx {
             decoder: KeyDecoder::default(),
             parser: StreamParser::new(nonce),
         }
-    }
-
-    fn refresh_cwd(&mut self) {
-        self.cwd = read_child_cwd(self.child_pid);
     }
 }
 
@@ -565,20 +795,13 @@ fn load_initial_history(home_dir: Option<&Path>) -> HistoryStore {
     }
 }
 
-fn read_child_cwd(child_pid: Pid) -> PathBuf {
-    let proc_cwd = PathBuf::from(format!("/proc/{}/cwd", child_pid.as_raw()));
-    std::fs::read_link(proc_cwd)
-        .or_else(|_| std::env::current_dir())
-        .unwrap_or_else(|_| PathBuf::from("/"))
-}
-
 fn event_loop(
     master: BorrowedFd<'_>,
     child_pid: Pid,
     nonce: String,
     initial_cols: usize,
 ) -> io::Result<u8> {
-    let mut ctx = SessionCtx::new(child_pid, nonce, initial_cols);
+    let mut ctx = SessionCtx::new(nonce, initial_cols);
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut buf = [0_u8; 4096];
@@ -900,13 +1123,23 @@ fn apply_parsed_chunk<W: io::Write>(
             ProtocolEvent::UnsupportedBash(ver) => {
                 flush_ps1_buffer(ctx, stdout)?;
                 flush_range(&parsed.visible, visible_start..parsed.visible.len(), stdout)?;
+                let hint = if cfg!(target_os = "macos") {
+                    "requires 4.4+; install via `brew install bash`"
+                } else {
+                    "requires 4.4+"
+                };
                 let notice = format!(
-                    "\r\nbosh: Bash {ver} detected (requires 4.4+); running in passthrough mode.\r\n"
+                    "\r\nbosh: Bash {ver} detected ({hint}); running in passthrough mode.\r\n"
                 );
                 stdout.write_all(notice.as_bytes())?;
                 stdout.flush()?;
                 ctx.state = WrapperState::DegradedPassthrough;
                 return Ok(());
+            }
+            ProtocolEvent::Cwd(dir) => {
+                if !dir.is_empty() {
+                    ctx.cwd = PathBuf::from(dir);
+                }
             }
             ProtocolEvent::CmdStart | ProtocolEvent::Ps2Prompt | ProtocolEvent::PromptStart => {
                 if matches!(ctx.state, WrapperState::Submitting { .. }) {
@@ -983,7 +1216,6 @@ fn apply_parsed_chunk<W: io::Write>(
                         &String::from_utf8_lossy(&ps1_raw),
                     );
                 }
-                ctx.refresh_cwd();
                 ctx.editor.reset();
                 ctx.state = WrapperState::Prompt;
             }
@@ -1102,7 +1334,7 @@ mod tests {
     use super::*;
 
     fn test_ctx(nonce: &str) -> SessionCtx {
-        SessionCtx::new(nix::unistd::getpid(), nonce.to_string(), 80)
+        SessionCtx::new(nonce.to_string(), 80)
     }
 
     #[test]
@@ -1176,5 +1408,118 @@ mod tests {
             multiline.first().map(|k| &k.input),
             Some(KeyInput::RawYield(_))
         ));
+    }
+
+    #[test]
+    fn parse_bash_version_output_handles_common_formats() {
+        assert_eq!(
+            parse_bash_version_output("GNU bash, version 3.2.57(1)-release (arm64-apple-darwin23)"),
+            Some((3, 2))
+        );
+        assert_eq!(
+            parse_bash_version_output("GNU bash, version 4.2.46(2)-release (x86_64-redhat)"),
+            Some((4, 2))
+        );
+        assert_eq!(
+            parse_bash_version_output("GNU bash, version 4.4.20(1)-release"),
+            Some((4, 4))
+        );
+        assert_eq!(
+            parse_bash_version_output("GNU bash, version 5.2.21(1)-release (x86_64-pc-linux-gnu)"),
+            Some((5, 2))
+        );
+        assert_eq!(
+            parse_bash_version_output("GNU bash, version 5.3.0(1)-release (aarch64-apple-darwin)"),
+            Some((5, 3))
+        );
+        assert_eq!(parse_bash_version_output("not bash at all"), None);
+    }
+
+    #[test]
+    fn resolve_bash_from_prefers_4_4_plus_and_respects_override() {
+        let nonce = bash_hook::generate_nonce().unwrap_or_else(|_| "0000".to_string());
+        let root = std::env::temp_dir().join(format!(
+            "bosh_resolve_bash_{}_{}",
+            std::process::id(),
+            nonce
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let old_dir = root.join("old");
+        let new_dir = root.join("new");
+        let override_bin = root.join("custom_bash");
+        assert!(std::fs::create_dir_all(&old_dir).is_ok());
+        assert!(std::fs::create_dir_all(&new_dir).is_ok());
+
+        let old_bash = old_dir.join("bash");
+        let new_bash = new_dir.join("bash");
+        let write_fake_bash = |path: &Path, ver_line: &str| {
+            let script = format!("#!/bin/sh\necho '{ver_line}'\n");
+            assert!(std::fs::write(path, script).is_ok());
+            assert!(std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).is_ok());
+        };
+
+        write_fake_bash(
+            &old_bash,
+            "GNU bash, version 3.2.57(1)-release (arm64-apple-darwin23)",
+        );
+        write_fake_bash(
+            &new_bash,
+            "GNU bash, version 5.2.37(1)-release (aarch64-apple-darwin23)",
+        );
+        write_fake_bash(&override_bin, "GNU bash, version 5.3.0(1)-release (custom)");
+
+        let joined_both = std::env::join_paths([&old_dir, &new_dir]).ok();
+        let resolved = resolve_bash_from(None, joined_both.as_deref(), None);
+        assert_eq!(resolved, new_bash);
+
+        let overridden =
+            resolve_bash_from(Some(override_bin.as_os_str()), joined_both.as_deref(), None);
+        assert_eq!(overridden, override_bin);
+
+        let joined_old_only = std::env::join_paths([&old_dir]).ok();
+        let fallback_only_dir = resolve_bash_from(None, joined_old_only.as_deref(), None);
+        assert!(fallback_only_dir.is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_temp_rcfile_has_private_mode_self_delete_and_cleans_on_drop() {
+        let handle = create_temp_rcfile("n_tmp", false);
+        assert!(handle.is_ok());
+        let Ok(handle) = handle else {
+            return;
+        };
+
+        assert!(handle.temp_path().is_some());
+        let Some(path) = handle.temp_path().map(Path::to_path_buf) else {
+            return;
+        };
+
+        assert!(path.is_file());
+        let mode = std::fs::metadata(&path).map_or(0, |m| m.permissions().mode() & 0o777);
+        assert_eq!(mode, 0o600);
+
+        let content = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(content.starts_with("rm -f -- '"));
+        assert!(content.contains(path.to_string_lossy().as_ref()));
+
+        drop(handle);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn osc_cwd_event_updates_session_cwd_and_ignores_forged_nonce() {
+        let mut ctx = test_ctx("n_cwd");
+        let mut out = Vec::new();
+
+        let valid = b"\x1b]7337;bosh;n_cwd;cwd;/var/tmp/my%25folder\x07\x1b]7337;bosh;n_cwd;prompt_ready\x07";
+        assert!(process_master_bytes(&mut ctx, valid, &mut out).is_ok());
+        assert_eq!(ctx.cwd, PathBuf::from("/var/tmp/my%folder"));
+        assert_eq!(ctx.state, WrapperState::Prompt);
+
+        let forged = b"\x1b]7337;bosh;bad_nonce;cwd;/etc\x07";
+        assert!(process_master_bytes(&mut ctx, forged, &mut out).is_ok());
+        assert_eq!(ctx.cwd, PathBuf::from("/var/tmp/my%folder"));
     }
 }

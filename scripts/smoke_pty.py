@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated Linux PTY smoke test suite for bosh staging and CI verification.
+"""Automated Unix PTY smoke test suite (Linux & macOS) for bosh staging and CI verification.
 
 Uses only the Python standard library and runs inside an isolated temporary
 sandbox and temporary HISTFILE so host user history and working directories
@@ -341,7 +341,7 @@ def run_suite(bin_path: str, cols: int, rows: int) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Automated Linux PTY smoke suite for bosh")
+    parser = argparse.ArgumentParser(description="Automated Unix PTY smoke suite for bosh")
     parser.add_argument("--bin", default="bosh", help="Path to bosh binary (default: bosh)")
     parser.add_argument("--cols", type=int, default=120, help="PTY width in columns (default: 120)")
     parser.add_argument("--rows", type=int, default=30, help="PTY height in rows (default: 30)")

@@ -1,13 +1,14 @@
-//! In-memory (`memfd`) Bash initialization hook generator.
+//! In-memory (`memfd`) or self-deleting temporary Bash initialization hook generator.
 //!
-//! Explicitly sources `/etc/bash.bashrc` and `~/.bashrc` (plus login profile
-//! files when invoked as a login shell), chains `PROMPT_COMMAND`/`PS0`/`PS2`
-//! with a session-unique OSC 7337 nonce, enables bracketed paste, and detects
-//! unsupported Bash versions (`< 4.4`).
+//! Explicitly sources `/etc/bash.bashrc` (or `/etc/bashrc`) and `~/.bashrc` (plus login
+//! profile files when invoked as a login shell), chains `PROMPT_COMMAND`/`PS0`/`PS2`
+//! with a session-unique OSC 7337 nonce, reports `$PWD`, enables bracketed paste,
+//! and detects unsupported Bash versions (`< 4.4`).
 
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Read as _};
+use std::path::Path;
 
 /// Minimum Bash major/minor version required for full `PS0` + Readline 7 support.
 pub const MIN_BASH_VERSION: (u32, u32) = (4, 4);
@@ -27,9 +28,32 @@ pub fn generate_nonce() -> io::Result<String> {
     Ok(out)
 }
 
-/// Builds the in-memory Bash initialization script passed via `--rcfile`.
+fn shell_single_quote(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('\'');
+    for ch in input.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Builds the Bash initialization script passed via `--rcfile`.
+///
+/// When `self_delete_path` is provided (temporary rcfile fallback on macOS or
+/// older Linux kernels without `memfd_create`), line 1 immediately unlinks that
+/// file after Bash has loaded the script into memory.
 #[must_use]
-pub fn generate_rcfile(nonce: &str, is_login: bool) -> String {
+pub fn generate_rcfile(nonce: &str, is_login: bool, self_delete_path: Option<&Path>) -> String {
+    let self_delete = self_delete_path.map_or_else(String::new, |path| {
+        let quoted = shell_single_quote(&path.to_string_lossy());
+        format!("rm -f -- {quoted} 2>/dev/null || true\n")
+    });
+
     let preamble = if is_login {
         r#"# bosh login shell initialization
 if [ -r /etc/profile ]; then
@@ -47,6 +71,8 @@ fi
         r#"# bosh interactive shell initialization
 if [ -r /etc/bash.bashrc ]; then
     . /etc/bash.bashrc
+elif [ -r /etc/bashrc ]; then
+    . /etc/bashrc
 fi
 if [ -r "$HOME/.bashrc" ]; then
     . "$HOME/.bashrc"
@@ -55,7 +81,7 @@ fi
     };
 
     format!(
-        r#"{preamble}
+        r#"{self_delete}{preamble}
 if [ "${{BASH_VERSINFO[0]:-0}}" -lt {min_maj} ] || {{ [ "${{BASH_VERSINFO[0]:-0}}" -eq {min_maj} ] && [ "${{BASH_VERSINFO[1]:-0}}" -lt {min_min} ]; }}; then
     printf '\033]7337;bosh;{nonce};unsupported_bash;%s\007' "${{BASH_VERSION:-unknown}}"
     return 0 2>/dev/null || true
@@ -69,7 +95,14 @@ __bosh_ready_tag='\[\e]7337;bosh;{nonce};prompt_ready\a\]'
 __bosh_ps2_tag='\[\e]7337;bosh;{nonce};ps2\a\]'
 
 __bosh_prompt_cmd() {{
-    printf '\033]7337;bosh;%s;prompt_start\007' "$__bosh_nonce"
+    local __bosh_rc=$?
+    local __bosh_cwd="${{PWD:-}}"
+    __bosh_cwd="${{__bosh_cwd//%/%25}}"
+    __bosh_cwd="${{__bosh_cwd//$'\007'/%07}}"
+    __bosh_cwd="${{__bosh_cwd//$'\033'/%1B}}"
+    __bosh_cwd="${{__bosh_cwd//$'\n'/%0A}}"
+    __bosh_cwd="${{__bosh_cwd//$'\r'/%0D}}"
+    printf '\033]7337;bosh;%s;prompt_start\007\033]7337;bosh;%s;cwd;%s\007' "$__bosh_nonce" "$__bosh_nonce" "$__bosh_cwd"
     case "${{PS1:-}}" in
         *";$__bosh_nonce;prompt_ready"*) ;;
         *) PS1="$__bosh_ps1_start_tag${{PS1:-}}$__bosh_ready_tag" ;;
@@ -78,6 +111,7 @@ __bosh_prompt_cmd() {{
         *";$__bosh_nonce;ps2"*) ;;
         *) PS2="$__bosh_ps2_tag${{PS2:-> }}" ;;
     esac
+    return "$__bosh_rc"
 }}
 
 PS0=$'\e]7337;bosh;{nonce};cmd_start\a'"${{PS0:-}}"
@@ -110,15 +144,25 @@ mod tests {
 
     #[test]
     fn rcfile_contains_expected_hooks_and_mode_sources() {
-        let non_login = generate_rcfile("abc123", false);
+        let non_login = generate_rcfile("abc123", false, None);
         assert!(non_login.contains(". \"$HOME/.bashrc\""));
+        assert!(non_login.contains(". /etc/bashrc"));
         assert!(!non_login.contains("/etc/profile"));
         assert!(non_login.contains("7337;bosh;abc123;cmd_start"));
         assert!(non_login.contains("prompt_ready"));
+        assert!(non_login.contains("cwd;%s"));
+        assert!(non_login.contains("local __bosh_rc=$?"));
+        assert!(non_login.contains("return \"$__bosh_rc\""));
         assert!(non_login.contains("enable-bracketed-paste on"));
 
-        let login = generate_rcfile("abc123", true);
+        let login = generate_rcfile("abc123", true, None);
         assert!(login.contains("/etc/profile"));
         assert!(login.contains(".bash_profile"));
+    }
+
+    #[test]
+    fn rcfile_prepends_quoted_self_delete_when_temp_path_given() {
+        let rc = generate_rcfile("abc123", false, Some(Path::new("/tmp/a b'c/rc.sh")));
+        assert!(rc.starts_with("rm -f -- '/tmp/a b'\\''c/rc.sh' 2>/dev/null || true\n"));
     }
 }

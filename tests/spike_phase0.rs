@@ -1,6 +1,6 @@
-//! Real Linux PTY integration tests for Phase 0 (Spike #0).
+//! Real Unix PTY integration tests for Phase 0 (Spike #0).
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 #![allow(clippy::missing_errors_doc)]
 
 use std::fs;
@@ -15,7 +15,10 @@ use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::pty::openpty;
 use nix::unistd::{dup2, setsid, write};
 
+#[cfg(target_os = "linux")]
 nix::ioctl_write_int_bad!(test_tiocsctty, nix::libc::TIOCSCTTY);
+#[cfg(not(target_os = "linux"))]
+nix::ioctl_none_bad!(test_tiocsctty, nix::libc::TIOCSCTTY);
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -71,7 +74,10 @@ impl PtyHarness {
         unsafe {
             cmd.pre_exec(move || {
                 let _ = setsid();
+                #[cfg(target_os = "linux")]
                 let _ = test_tiocsctty(slave_raw, 0);
+                #[cfg(not(target_os = "linux"))]
+                let _ = test_tiocsctty(slave_raw);
                 let _ = dup2(slave_raw, nix::libc::STDIN_FILENO);
                 let _ = dup2(slave_raw, nix::libc::STDOUT_FILENO);
                 let _ = dup2(slave_raw, nix::libc::STDERR_FILENO);

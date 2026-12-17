@@ -1,8 +1,8 @@
-//! Phase 3 & 4 Linux PTY hardening tests:
+//! Phase 3 & 4 Unix PTY hardening tests:
 //! `mkdir` `NewTarget` guard, alt-screen & silent password passthrough,
 //! type-ahead safety, `tmux` pane isolation (`BOSH_PTY`), and `SIGHUP` exit.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 #![allow(clippy::missing_errors_doc)]
 
 use std::fs;
@@ -17,7 +17,10 @@ use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::pty::openpty;
 use nix::unistd::{dup2, setsid, write};
 
+#[cfg(target_os = "linux")]
 nix::ioctl_write_int_bad!(p34_tiocsctty, nix::libc::TIOCSCTTY);
+#[cfg(not(target_os = "linux"))]
+nix::ioctl_none_bad!(p34_tiocsctty, nix::libc::TIOCSCTTY);
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -78,7 +81,10 @@ impl PtySession {
         unsafe {
             cmd.pre_exec(move || {
                 let _ = setsid();
+                #[cfg(target_os = "linux")]
                 let _ = p34_tiocsctty(slave_raw, 0);
+                #[cfg(not(target_os = "linux"))]
+                let _ = p34_tiocsctty(slave_raw);
                 let _ = dup2(slave_raw, nix::libc::STDIN_FILENO);
                 let _ = dup2(slave_raw, nix::libc::STDOUT_FILENO);
                 let _ = dup2(slave_raw, nix::libc::STDERR_FILENO);
@@ -294,6 +300,10 @@ fn type_ahead_during_running_command_never_corrupts_next_prompt() -> TestResult 
     s.exit_cleanly()
 }
 
+fn has_pty_device(text: &str, prefix: &str) -> bool {
+    text.contains(&format!("{prefix}/dev/pts/")) || text.contains(&format!("{prefix}/dev/ttys"))
+}
+
 #[test]
 fn tmux_new_pane_launches_bosh_with_distinct_pty() -> TestResult {
     let mut s = PtySession::spawn("tmux_pane")?;
@@ -309,7 +319,7 @@ fn tmux_new_pane_launches_bosh_with_distinct_pty() -> TestResult {
     s.send(cmd.as_bytes())?;
     let outer_out = s.read_until("P34> ", Duration::from_secs(5))?;
     assert!(
-        outer_out.contains("OUTER_PTY=/dev/pts/"),
+        has_pty_device(&outer_out, "OUTER_PTY="),
         "got: {outer_out:?}"
     );
 
@@ -327,7 +337,7 @@ fn tmux_new_pane_launches_bosh_with_distinct_pty() -> TestResult {
     let mut inner_content = String::new();
     while Instant::now() < deadline {
         if let Ok(content) = fs::read_to_string(&mux_out) {
-            if content.contains("INNER_PTY=/dev/pts/") {
+            if has_pty_device(&content, "INNER_PTY=") {
                 inner_content = content;
                 break;
             }
@@ -343,7 +353,7 @@ fn tmux_new_pane_launches_bosh_with_distinct_pty() -> TestResult {
     s.read_until("P34> ", Duration::from_secs(5))?;
 
     assert!(
-        inner_content.contains("INNER_PTY=/dev/pts/"),
+        has_pty_device(&inner_content, "INNER_PTY="),
         "expected inner tmux bosh pane to export BOSH_PTY, got: {inner_content:?}"
     );
 

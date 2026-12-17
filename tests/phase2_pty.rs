@@ -1,6 +1,6 @@
-//! End-to-end Linux PTY integration tests for Phase 2 live completion and typo fixing.
+//! End-to-end Unix PTY integration tests for Phase 2 live completion and typo fixing.
 
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 #![allow(clippy::missing_errors_doc)]
 
 use std::fs;
@@ -15,7 +15,10 @@ use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::pty::openpty;
 use nix::unistd::{dup2, setsid, write};
 
+#[cfg(target_os = "linux")]
 nix::ioctl_write_int_bad!(p2_tiocsctty, nix::libc::TIOCSCTTY);
+#[cfg(not(target_os = "linux"))]
+nix::ioctl_none_bad!(p2_tiocsctty, nix::libc::TIOCSCTTY);
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -75,7 +78,10 @@ impl PtySession {
         unsafe {
             cmd.pre_exec(move || {
                 let _ = setsid();
+                #[cfg(target_os = "linux")]
                 let _ = p2_tiocsctty(slave_raw, 0);
+                #[cfg(not(target_os = "linux"))]
+                let _ = p2_tiocsctty(slave_raw);
                 let _ = dup2(slave_raw, nix::libc::STDIN_FILENO);
                 let _ = dup2(slave_raw, nix::libc::STDOUT_FILENO);
                 let _ = dup2(slave_raw, nix::libc::STDERR_FILENO);
@@ -281,6 +287,28 @@ fn double_tab_cycles_multiple_directory_candidates() -> TestResult {
     assert!(
         out.contains("alpha_two"),
         "expected 2nd Tab to cycle to alpha_two, got: {out:?}"
+    );
+
+    s.exit_cleanly()
+}
+
+#[test]
+fn osc_cwd_tracks_cd_into_directory_with_spaces() -> TestResult {
+    let mut s = PtySession::spawn("osc_cwd_spaces")?;
+    fs::create_dir_all(s.ws.work().join("sub dir/target_folder"))?;
+    s.read_until("P2> ", Duration::from_secs(5))?;
+
+    s.send(b"cd 'sub dir'\r")?;
+    s.read_until("P2> ", Duration::from_secs(5))?;
+
+    s.send(b"cd targt_folder\t\r")?;
+    s.read_until("P2> ", Duration::from_secs(5))?;
+
+    s.send(b"pwd\r")?;
+    let out = s.read_until("P2> ", Duration::from_secs(5))?;
+    assert!(
+        out.contains("sub dir/target_folder"),
+        "expected OSC cwd tracking into directory with spaces, got: {out:?}"
     );
 
     s.exit_cleanly()

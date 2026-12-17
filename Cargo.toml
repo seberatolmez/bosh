@@ -3,7 +3,7 @@ name = "bosh"
 version = "0.1.1"
 edition = "2021"
 rust-version = "1.75"
-description = "Typo-tolerant live ghost-suggestion shell wrapper for Linux VMs"
+description = "Typo-tolerant live ghost-suggestion shell wrapper for Linux and macOS"
 license = "MIT"
 
 [lib]
@@ -17,7 +17,7 @@ path = "src/main.rs"
 [dependencies]
 unicode-width = "0.2"
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(unix)'.dependencies]
 nix = { version = "0.29", features = ["fs", "ioctl", "poll", "process", "signal", "term"] }
 
 [profile.release]
