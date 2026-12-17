@@ -87,36 +87,8 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Run unit tests & bounded macOS PTY diagnostics
-        run: |
-          cargo test --lib -- --nocapture
-          cargo build --bin bosh
-          python3 - <<'PY'
-          import os, subprocess, sys
-
-          failures = 0
-
-          def run_bounded(cmd, env=None, timeout=45):
-              global failures
-              print(f"=== RUN: {' '.join(cmd)} ===", flush=True)
-              try:
-                  res = subprocess.run(cmd, env=env, timeout=timeout)
-                  if res.returncode != 0:
-                      print(f"=== FAILED (rc={res.returncode}): {' '.join(cmd)} ===", flush=True)
-                      failures += 1
-              except subprocess.TimeoutExpired:
-                  print(f"=== TIMEOUT ({timeout}s): {' '.join(cmd)} ===", flush=True)
-                  subprocess.run(["ps", "-eo", "pid,ppid,pgid,stat,comm"])
-                  failures += 1
-
-          env = os.environ.copy()
-          env["BOSH_TEST_TRACE"] = "1"
-          run_bounded(["python3", "scripts/smoke_pty.py", "--bin", "target/debug/bosh"], timeout=45)
-          run_bounded(["cargo", "test", "--test", "phase2_pty", "--", "--test-threads=1", "--nocapture"], env=env, timeout=45)
-          run_bounded(["cargo", "test", "--test", "spike_phase0", "--", "--test-threads=1", "--nocapture"], timeout=45)
-          run_bounded(["cargo", "test", "--test", "phase3_4_pty", "--", "--test-threads=1", "--nocapture"], timeout=45)
-          sys.exit(1 if failures else 0)
-          PY
+      - name: Run unit and macOS PTY integration tests
+        run: cargo test -- --nocapture
 
       - name: Build macOS arm64 & x86_64 release binaries
         run: |

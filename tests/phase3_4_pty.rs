@@ -240,16 +240,40 @@ impl PtySession {
         Err(format!("EOF before '{needle}'; recent:\n{recent:?}").into())
     }
 
+    fn drain_master(&mut self) {
+        let mut buf = [0_u8; 4096];
+        let mut reached_eof = false;
+        if let Some(master) = self.master.as_ref() {
+            loop {
+                match nix::unistd::read(master.as_raw_fd(), &mut buf) {
+                    Ok(0) | Err(nix::errno::Errno::EIO) => {
+                        reached_eof = true;
+                        break;
+                    }
+                    Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        if reached_eof {
+            drop(self.master.take());
+        }
+    }
+
     fn exit_cleanly(mut self) -> TestResult {
         self.send(b"exit 0\r")?;
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
+            self.drain_master();
             if let Some(status) = self.child.try_wait()? {
+                drop(self.master.take());
                 assert!(status.success(), "bosh exited with {status}");
                 return Ok(());
             }
             if Instant::now() >= deadline {
+                drop(self.master.take());
                 let _ = self.child.kill();
+                let _ = self.child.wait();
                 return Err("timed out waiting for bosh to exit".into());
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -259,6 +283,7 @@ impl PtySession {
 
 impl Drop for PtySession {
     fn drop(&mut self) {
+        drop(self.master.take());
         if let Ok(None) = self.child.try_wait() {
             let _ = self.child.kill();
             let _ = self.child.wait();

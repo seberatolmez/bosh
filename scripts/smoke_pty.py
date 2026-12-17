@@ -85,7 +85,7 @@ class PtyRunner:
             os.setsid()
             fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
 
-        self.master_fd = master_fd
+        self.master_fd: int | None = master_fd
         self.proc = subprocess.Popen(
             [bin_path],
             stdin=slave_fd,
@@ -99,6 +99,8 @@ class PtyRunner:
         os.close(slave_fd)
 
     def send(self, data: bytes) -> None:
+        if self.master_fd is None:
+            raise OSError("PTY master fd is closed")
         view = memoryview(data)
         sent = 0
         while sent < len(view):
@@ -109,7 +111,7 @@ class PtyRunner:
         deadline = time.monotonic() + max_s
         last_rx = time.monotonic()
         chunks: list[bytes] = []
-        while True:
+        while self.master_fd is not None:
             now = time.monotonic()
             if now >= deadline:
                 break
@@ -135,7 +137,7 @@ class PtyRunner:
         deadline = time.monotonic() + timeout_s
         buf = ""
         last_rx = time.monotonic()
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and self.master_fd is not None:
             rem = max(0.02, min(0.12, deadline - time.monotonic()))
             ready, _, _ = select.select([self.master_fd], [], [], rem)
             if ready:
@@ -159,7 +161,39 @@ class PtyRunner:
         self.send(b"\x03")
         return self.wait_prompt(timeout_s=4.0)
 
+    def close_master(self) -> None:
+        if self.master_fd is not None:
+            try:
+                os.close(self.master_fd)
+            except OSError:
+                pass
+            self.master_fd = None
+
+    def wait_exit(self, timeout_s: float = 4.0) -> int:
+        deadline = time.monotonic() + timeout_s
+        while True:
+            rc = self.proc.poll()
+            if rc is not None:
+                self.close_master()
+                return rc
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise subprocess.TimeoutExpired(self.proc.args, timeout_s)
+            if self.master_fd is not None:
+                ready, _, _ = select.select([self.master_fd], [], [], min(0.05, rem))
+                if ready:
+                    try:
+                        data = os.read(self.master_fd, 4096)
+                    except OSError:
+                        self.close_master()
+                    else:
+                        if not data:
+                            self.close_master()
+            else:
+                time.sleep(min(0.02, rem))
+
     def close(self) -> None:
+        self.close_master()
         try:
             if self.proc.poll() is None:
                 os.killpg(self.proc.pid, signal.SIGTERM)
@@ -167,12 +201,9 @@ class PtyRunner:
         except Exception:
             try:
                 self.proc.kill()
+                self.proc.wait(timeout=2)
             except Exception:
                 pass
-        try:
-            os.close(self.master_fd)
-        except OSError:
-            pass
         shutil.rmtree(self.tmp_root, ignore_errors=True)
 
 
@@ -317,7 +348,7 @@ def run_suite(bin_path: str, cols: int, rows: int) -> int:
         secret_out = strip_ansi(runner.wait_prompt())
 
         runner.send(b"exit 0\r")
-        exit_code = runner.proc.wait(timeout=4)
+        exit_code = runner.wait_exit(timeout_s=4.0)
 
         safety_ok = (
             "dspace9" not in digit_frame

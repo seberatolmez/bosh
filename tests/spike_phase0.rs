@@ -65,7 +65,7 @@ impl Drop for TempHome {
 }
 
 struct PtyHarness {
-    master: OwnedFd,
+    master: Option<OwnedFd>,
     child: Child,
     _home: TempHome,
     transcript: String,
@@ -120,7 +120,7 @@ impl PtyHarness {
         drop(spawn_guard);
 
         Ok(Self {
-            master: pty.master,
+            master: Some(pty.master),
             child,
             _home: home,
             transcript: String::new(),
@@ -129,10 +129,16 @@ impl PtyHarness {
     }
 
     fn send(&self, bytes: &[u8]) -> io::Result<()> {
+        let Some(master) = self.master.as_ref() else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "master fd closed",
+            ));
+        };
         let mut rest = bytes;
         let deadline = Instant::now() + Duration::from_secs(3);
         while !rest.is_empty() {
-            match write(self.master.as_fd(), rest) {
+            match write(master.as_fd(), rest) {
                 Ok(0) => {
                     return Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -149,7 +155,7 @@ impl PtyHarness {
                             "timed out writing to test PTY",
                         ));
                     }
-                    let mut pfd = [PollFd::new(self.master.as_fd(), PollFlags::POLLOUT)];
+                    let mut pfd = [PollFd::new(master.as_fd(), PollFlags::POLLOUT)];
                     let _ = poll(&mut pfd, PollTimeout::from(50_u16));
                 }
                 Err(nix::errno::Errno::EINTR) => {}
@@ -186,9 +192,12 @@ impl PtyHarness {
                 );
             }
 
+            let Some(master) = self.master.as_ref() else {
+                return Err("master fd closed".into());
+            };
             let rem_ms = u16::try_from(deadline.saturating_duration_since(now).as_millis().min(50))
                 .unwrap_or(50);
-            let mut fds = [PollFd::new(self.master.as_fd(), PollFlags::POLLIN)];
+            let mut fds = [PollFd::new(master.as_fd(), PollFlags::POLLIN)];
             match poll(&mut fds, PollTimeout::from(rem_ms)) {
                 Ok(_) | Err(nix::errno::Errno::EINTR) => {}
                 Err(err) => return Err(Box::new(io::Error::from(err))),
@@ -201,7 +210,7 @@ impl PtyHarness {
 
             let mut saw_data = false;
             loop {
-                match nix::unistd::read(self.master.as_raw_fd(), &mut buf) {
+                match nix::unistd::read(master.as_raw_fd(), &mut buf) {
                     Ok(0) | Err(nix::errno::Errno::EIO) => {
                         let recent = self.transcript.get(start_len..).unwrap_or_default();
                         return Err(
@@ -231,16 +240,40 @@ impl PtyHarness {
         Err(format!("EOF before '{needle}'; recent output:\n{recent:?}").into())
     }
 
+    fn drain_master(&mut self) {
+        let mut buf = [0_u8; 4096];
+        let mut reached_eof = false;
+        if let Some(master) = self.master.as_ref() {
+            loop {
+                match nix::unistd::read(master.as_raw_fd(), &mut buf) {
+                    Ok(0) | Err(nix::errno::Errno::EIO) => {
+                        reached_eof = true;
+                        break;
+                    }
+                    Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        if reached_eof {
+            drop(self.master.take());
+        }
+    }
+
     fn exit_cleanly(mut self) -> TestResult {
         self.send(b"exit\r")?;
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
+            self.drain_master();
             if let Some(status) = self.child.try_wait()? {
+                drop(self.master.take());
                 assert!(status.success(), "bosh exited with {status}");
                 return Ok(());
             }
             if Instant::now() >= deadline {
+                drop(self.master.take());
                 let _ = self.child.kill();
+                let _ = self.child.wait();
                 return Err("timed out waiting for bosh to exit".into());
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -250,6 +283,7 @@ impl PtyHarness {
 
 impl Drop for PtyHarness {
     fn drop(&mut self) {
+        drop(self.master.take());
         if let Ok(None) = self.child.try_wait() {
             let _ = self.child.kill();
             let _ = self.child.wait();

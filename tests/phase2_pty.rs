@@ -68,15 +68,8 @@ impl Drop for TempWorkspace {
     }
 }
 
-fn trace(tag: &str, msg: &str) {
-    if std::env::var_os("BOSH_TEST_TRACE").is_some() {
-        eprintln!("[bosh-trace:{tag}] {msg}");
-    }
-}
-
 struct PtySession {
-    tag: String,
-    master: OwnedFd,
+    master: Option<OwnedFd>,
     child: Child,
     ws: TempWorkspace,
     transcript: String,
@@ -86,11 +79,9 @@ impl PtySession {
     #[allow(unsafe_code)]
     fn spawn(tag: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let ws = TempWorkspace::new(tag)?;
-        trace(tag, "spawn: acquiring lock");
         let spawn_guard = SPAWN_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        trace(tag, "spawn: openpty");
         let pty = openpty(None, None)?;
         let slave_raw = pty.slave.as_raw_fd();
         let master_raw = pty.master.as_raw_fd();
@@ -128,16 +119,12 @@ impl PtySession {
             });
         }
 
-        trace(tag, "spawn: cmd.spawn");
         let child = cmd.spawn()?;
-        let child_id = child.id();
         drop(pty.slave);
         drop(spawn_guard);
-        trace(tag, &format!("spawn: done (pid={child_id})"));
 
         Ok(Self {
-            tag: tag.to_string(),
-            master: pty.master,
+            master: Some(pty.master),
             child,
             ws,
             transcript: String::new(),
@@ -145,11 +132,16 @@ impl PtySession {
     }
 
     fn send(&self, bytes: &[u8]) -> io::Result<()> {
-        trace(&self.tag, &format!("send: start ({} bytes)", bytes.len()));
+        let Some(master) = self.master.as_ref() else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "master fd closed",
+            ));
+        };
         let mut rest = bytes;
         let deadline = Instant::now() + Duration::from_secs(3);
         while !rest.is_empty() {
-            match write(self.master.as_fd(), rest) {
+            match write(master.as_fd(), rest) {
                 Ok(0) => {
                     return Err(io::Error::new(
                         io::ErrorKind::WriteZero,
@@ -166,14 +158,13 @@ impl PtySession {
                             "timed out writing to test PTY",
                         ));
                     }
-                    let mut pfd = [PollFd::new(self.master.as_fd(), PollFlags::POLLOUT)];
+                    let mut pfd = [PollFd::new(master.as_fd(), PollFlags::POLLOUT)];
                     let _ = poll(&mut pfd, PollTimeout::from(50_u16));
                 }
                 Err(nix::errno::Errno::EINTR) => {}
                 Err(err) => return Err(io::Error::from(err)),
             }
         }
-        trace(&self.tag, "send: done");
         Ok(())
     }
 
@@ -185,12 +176,10 @@ impl PtySession {
         let start_len = self.transcript.len();
         let deadline = Instant::now() + timeout;
         let mut buf = [0_u8; 4096];
-        trace(&self.tag, &format!("read_until: start '{needle}'"));
 
         loop {
             if let Some(recent) = self.transcript.get(start_len..) {
                 if recent.contains(needle) {
-                    trace(&self.tag, &format!("read_until: matched '{needle}'"));
                     return Ok(recent.to_string());
                 }
             }
@@ -201,9 +190,12 @@ impl PtySession {
                 return Err(format!("timeout waiting for '{needle}'; recent:\n{recent:?}").into());
             }
 
+            let Some(master) = self.master.as_ref() else {
+                return Err("master fd closed".into());
+            };
             let rem_ms = u16::try_from(deadline.saturating_duration_since(now).as_millis().min(50))
                 .unwrap_or(50);
-            let mut fds = [PollFd::new(self.master.as_fd(), PollFlags::POLLIN)];
+            let mut fds = [PollFd::new(master.as_fd(), PollFlags::POLLIN)];
             match poll(&mut fds, PollTimeout::from(rem_ms)) {
                 Ok(_) | Err(nix::errno::Errno::EINTR) => {}
                 Err(err) => return Err(Box::new(io::Error::from(err))),
@@ -213,16 +205,10 @@ impl PtySession {
                 .first()
                 .and_then(|p| p.revents())
                 .unwrap_or_else(PollFlags::empty);
-            if !revents.is_empty() {
-                trace(
-                    &self.tag,
-                    &format!("read_until: poll -> revents={revents:?}"),
-                );
-            }
 
             let mut saw_data = false;
             loop {
-                match nix::unistd::read(self.master.as_raw_fd(), &mut buf) {
+                match nix::unistd::read(master.as_raw_fd(), &mut buf) {
                     Ok(0) | Err(nix::errno::Errno::EIO) => {
                         let recent = self.transcript.get(start_len..).unwrap_or_default();
                         return Err(format!("EOF before '{needle}'; recent:\n{recent:?}").into());
@@ -250,18 +236,40 @@ impl PtySession {
         Err(format!("EOF before '{needle}'; recent:\n{recent:?}").into())
     }
 
+    fn drain_master(&mut self) {
+        let mut buf = [0_u8; 4096];
+        let mut reached_eof = false;
+        if let Some(master) = self.master.as_ref() {
+            loop {
+                match nix::unistd::read(master.as_raw_fd(), &mut buf) {
+                    Ok(0) | Err(nix::errno::Errno::EIO) => {
+                        reached_eof = true;
+                        break;
+                    }
+                    Ok(_) | Err(nix::errno::Errno::EINTR) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        if reached_eof {
+            drop(self.master.take());
+        }
+    }
+
     fn exit_cleanly(mut self) -> TestResult {
-        trace(&self.tag, "exit_cleanly: start");
         self.send(b"exit 0\r")?;
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
+            self.drain_master();
             if let Some(status) = self.child.try_wait()? {
+                drop(self.master.take());
                 assert!(status.success(), "bosh exited with {status}");
-                trace(&self.tag, "exit_cleanly: done");
                 return Ok(());
             }
             if Instant::now() >= deadline {
+                drop(self.master.take());
                 let _ = self.child.kill();
+                let _ = self.child.wait();
                 return Err("timed out waiting for bosh to exit".into());
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -271,12 +279,11 @@ impl PtySession {
 
 impl Drop for PtySession {
     fn drop(&mut self) {
-        trace(&self.tag, "drop: start");
+        drop(self.master.take());
         if let Ok(None) = self.child.try_wait() {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        trace(&self.tag, "drop: done");
     }
 }
 
