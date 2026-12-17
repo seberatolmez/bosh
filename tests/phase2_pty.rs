@@ -5,15 +5,33 @@
 
 use std::fs;
 use std::io;
-use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use nix::fcntl::{fcntl, FcntlArg, FdFlag, OFlag};
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::pty::openpty;
 use nix::unistd::{dup2, setsid, write};
+
+static SPAWN_LOCK: Mutex<()> = Mutex::new(());
+
+fn set_cloexec(fd: RawFd) -> io::Result<()> {
+    let flags = fcntl(fd, FcntlArg::F_GETFD).map_err(io::Error::from)?;
+    let updated = FdFlag::from_bits_truncate(flags) | FdFlag::FD_CLOEXEC;
+    fcntl(fd, FcntlArg::F_SETFD(updated)).map_err(io::Error::from)?;
+    Ok(())
+}
+
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    let flags = fcntl(fd, FcntlArg::F_GETFL).map_err(io::Error::from)?;
+    let updated = OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK;
+    fcntl(fd, FcntlArg::F_SETFL(updated)).map_err(io::Error::from)?;
+    Ok(())
+}
 
 #[cfg(target_os = "linux")]
 nix::ioctl_write_int_bad!(p2_tiocsctty, nix::libc::TIOCSCTTY);
@@ -61,9 +79,15 @@ impl PtySession {
     #[allow(unsafe_code)]
     fn spawn(tag: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let ws = TempWorkspace::new(tag)?;
+        let spawn_guard = SPAWN_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pty = openpty(None, None)?;
         let slave_raw = pty.slave.as_raw_fd();
         let master_raw = pty.master.as_raw_fd();
+        set_cloexec(master_raw)?;
+        set_cloexec(slave_raw)?;
+        set_nonblocking(master_raw)?;
 
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_bosh"));
         cmd.current_dir(ws.work())
@@ -97,6 +121,7 @@ impl PtySession {
 
         let child = cmd.spawn()?;
         drop(pty.slave);
+        drop(spawn_guard);
 
         Ok(Self {
             master: pty.master,
@@ -118,6 +143,10 @@ impl PtySession {
                 }
                 Ok(n) => {
                     rest = rest.get(n..).unwrap_or_default();
+                }
+                Err(nix::errno::Errno::EAGAIN) => {
+                    let mut pfd = [PollFd::new(self.master.as_fd(), PollFlags::POLLOUT)];
+                    let _ = poll(&mut pfd, PollTimeout::from(50_u16));
                 }
                 Err(nix::errno::Errno::EINTR) => {}
                 Err(err) => return Err(io::Error::from(err)),
@@ -148,13 +177,11 @@ impl PtySession {
                 return Err(format!("timeout waiting for '{needle}'; recent:\n{recent:?}").into());
             }
 
-            let rem_ms =
-                u16::try_from(deadline.saturating_duration_since(now).as_millis().min(200))
-                    .unwrap_or(200);
+            let rem_ms = u16::try_from(deadline.saturating_duration_since(now).as_millis().min(50))
+                .unwrap_or(50);
             let mut fds = [PollFd::new(self.master.as_fd(), PollFlags::POLLIN)];
             match poll(&mut fds, PollTimeout::from(rem_ms)) {
-                Ok(0) | Err(nix::errno::Errno::EINTR) => continue,
-                Ok(_) => {}
+                Ok(_) | Err(nix::errno::Errno::EINTR) => {}
                 Err(err) => return Err(Box::new(io::Error::from(err))),
             }
 
@@ -163,18 +190,28 @@ impl PtySession {
                 .and_then(|p| p.revents())
                 .unwrap_or_else(PollFlags::empty);
 
-            if revents.contains(PollFlags::POLLIN) {
+            let mut saw_data = false;
+            loop {
                 match nix::unistd::read(self.master.as_raw_fd(), &mut buf) {
-                    Ok(0) | Err(nix::errno::Errno::EIO) => break,
+                    Ok(0) | Err(nix::errno::Errno::EIO) => {
+                        let recent = self.transcript.get(start_len..).unwrap_or_default();
+                        return Err(format!("EOF before '{needle}'; recent:\n{recent:?}").into());
+                    }
                     Ok(n) => {
                         if let Some(chunk) = buf.get(..n) {
                             self.transcript.push_str(&String::from_utf8_lossy(chunk));
+                            saw_data = true;
                         }
                     }
+                    Err(nix::errno::Errno::EAGAIN) => break,
                     Err(nix::errno::Errno::EINTR) => {}
                     Err(err) => return Err(Box::new(io::Error::from(err))),
                 }
-            } else if revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
+            }
+
+            if !saw_data
+                && revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL)
+            {
                 break;
             }
         }

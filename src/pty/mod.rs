@@ -7,9 +7,7 @@ use std::collections::HashSet;
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::OpenOptions;
 use std::io::{self, IsTerminal as _, Read as _, Write as _};
-#[cfg(target_os = "linux")]
-use std::os::fd::OwnedFd;
-use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, RawFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
@@ -20,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use nix::fcntl::{fcntl, FcntlArg, FdFlag, OFlag};
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 use nix::pty::openpty;
 #[cfg(target_os = "linux")]
@@ -628,12 +627,29 @@ fn create_temp_rcfile(nonce: &str, is_login: bool) -> io::Result<RcfileHandle> {
     ))
 }
 
+fn set_cloexec(fd: RawFd) -> io::Result<()> {
+    let flags = fcntl(fd, FcntlArg::F_GETFD).map_err(io::Error::from)?;
+    let updated = FdFlag::from_bits_truncate(flags) | FdFlag::FD_CLOEXEC;
+    fcntl(fd, FcntlArg::F_SETFD(updated)).map_err(io::Error::from)?;
+    Ok(())
+}
+
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    let flags = fcntl(fd, FcntlArg::F_GETFL).map_err(io::Error::from)?;
+    let updated = OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK;
+    fcntl(fd, FcntlArg::F_SETFL(updated)).map_err(io::Error::from)?;
+    Ok(())
+}
+
 fn run_pty_session(bash_bin: &Path, _args: &[String], is_login: bool) -> io::Result<u8> {
     let nonce = bash_hook::generate_nonce()?;
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut rcfile = prepare_rcfile(&nonce, is_login)?;
 
     let pty = openpty(None, None).map_err(io::Error::from)?;
+    set_cloexec(pty.master.as_raw_fd())?;
+    set_cloexec(pty.slave.as_raw_fd())?;
+    set_nonblocking(pty.master.as_raw_fd())?;
     let initial_cols = sync_winsize(io::stdin().as_fd(), pty.master.as_fd());
     let slave_tty_name = ttyname(pty.slave.as_fd()).map_err(io::Error::from)?;
 
@@ -661,7 +677,7 @@ fn run_pty_session(bash_bin: &Path, _args: &[String], is_login: bool) -> io::Res
     rcfile.close_parent_fd();
 
     let _raw_guard = RawModeGuard::enter()?;
-    let exit_code = event_loop(pty.master.as_fd(), child_pid, nonce, initial_cols)?;
+    let exit_code = event_loop(pty.master, child_pid, nonce, initial_cols)?;
     Ok(exit_code)
 }
 
@@ -797,7 +813,7 @@ fn load_initial_history(home_dir: Option<&Path>) -> HistoryStore {
 }
 
 fn event_loop(
-    master: BorrowedFd<'_>,
+    master: OwnedFd,
     child_pid: Pid,
     nonce: String,
     initial_cols: usize,
@@ -808,7 +824,7 @@ fn event_loop(
     let mut buf = [0_u8; 4096];
 
     loop {
-        if handle_pending_signals(&mut ctx, stdin.as_fd(), master, child_pid) {
+        if handle_pending_signals(&mut ctx, stdin.as_fd(), master.as_fd(), child_pid) {
             break;
         }
 
@@ -832,7 +848,7 @@ fn event_loop(
         };
         let mut fds = [
             PollFd::new(stdin.as_fd(), PollFlags::POLLIN),
-            PollFd::new(master, PollFlags::POLLIN),
+            PollFd::new(master.as_fd(), PollFlags::POLLIN),
         ];
 
         match poll(&mut fds, PollTimeout::from(timeout_ms)) {
@@ -859,7 +875,7 @@ fn event_loop(
                 }
                 Ok(n) => {
                     if let Some(chunk) = buf.get(..n) {
-                        process_stdin_bytes(&mut ctx, chunk, master, &mut stdout)?;
+                        process_stdin_bytes(&mut ctx, chunk, master.as_fd(), &mut stdout)?;
                     }
                 }
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
@@ -871,29 +887,35 @@ fn event_loop(
             }
         }
 
-        if stdin_revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
+        if stdin_revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL) {
             forward_hangup(child_pid);
             break;
         }
 
-        if master_revents.contains(PollFlags::POLLIN) {
+        loop {
             match nix::unistd::read(master.as_raw_fd(), &mut buf) {
-                Ok(0) | Err(nix::errno::Errno::EIO) => break,
+                Ok(0) | Err(nix::errno::Errno::EIO) => {
+                    drop(master);
+                    return wait_child_exit(child_pid);
+                }
                 Ok(n) => {
                     if let Some(chunk) = buf.get(..n) {
                         process_master_bytes(&mut ctx, chunk, &mut stdout)?;
                     }
                 }
+                Err(nix::errno::Errno::EAGAIN) => break,
                 Err(nix::errno::Errno::EINTR) => {}
                 Err(err) => return Err(io::Error::from(err)),
             }
         }
 
-        if master_revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
+        if master_revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL)
+        {
             break;
         }
     }
 
+    drop(master);
     wait_child_exit(child_pid)
 }
 
@@ -1282,6 +1304,10 @@ fn write_all_fd(fd: BorrowedFd<'_>, mut data: &[u8]) -> io::Result<()> {
             }
             Ok(written) => {
                 data = data.get(written..).unwrap_or_default();
+            }
+            Err(nix::errno::Errno::EAGAIN) => {
+                let mut pfd = [PollFd::new(fd, PollFlags::POLLOUT)];
+                let _ = poll(&mut pfd, PollTimeout::from(50_u16));
             }
             Err(nix::errno::Errno::EINTR) => {}
             Err(err) => return Err(io::Error::from(err)),
